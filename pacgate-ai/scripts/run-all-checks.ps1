@@ -119,19 +119,17 @@ $gates = @(    'scripts/test-install-render.ps1'
     # The per-tool loop guard counted bash calls MONOTONICALLY per thread at
     # v2.0.0, so a productive document run was force-stopped mid-work at 50
     # (measured: 92 calls / 71 bash / 55 distinct commands, thread 6cc8dfae,
-    # 2026-10-27). The backport makes the counter windowed; the config ceiling
-    # gives it headroom. Both halves are asserted here, plus live replay against
-    # the mounted module so a silent un-mount fails loudly.
-    'scripts/test-loop-detection-window.ps1'
-    # The chat UI sent recursion_limit: 1000 per run and build_run_config()
-    # overwrote its own 100 default with it. LangGraph counts super-steps against
-    # that number, and 1000 turned out to sit BELOW this graph's legitimate working
-    # depth: measured 2026-11-07, 22 runs died with GraphRecursionError, every one
-    # carrying a client budget died at exactly 1000, while the deepest SUCCESSFUL run
-    # needed 138 LLM calls (~1250-1350 super-steps). The cap bounds an upper request;
-    # the FLOOR is what stops a client pinning the stack below what the graph needs.
-    # This gate asserts both, using the module mounted into the RUNNING container.
-    'scripts/test-run-recursion-cap.ps1'
+    # 2026-10-27). v2.2.0 absorbed the fix upstream (per-run windowed counters),
+    # so the patch is gone; this gate asserts the shipped image actually carries
+    # the upstream fix and that the config keeps bash headroom.
+    'scripts/test-loop-detection.ps1'
+    # v2.2.0 owns the client clamp: build_run_config clamps a client-supplied
+    # recursion_limit against AppConfig.max_recursion_limit and falls back to
+    # recursion_limit on junk input. There is no floor any more. This gate pins
+    # the two config values, proves the deleted back-port is really gone, and
+    # (when the container is the 2.2.0 build) probes the live clamp. The retired
+    # back-port file is retained on disk only because the live container mounts it.
+    'scripts/test-recursion-budget.ps1'
     # A run killed at the recursion ceiling is RECOVERABLE only because thread
     # outputs land on the /data bind mount and stay downloadable. Nothing asserted
     # that until now, and the property is easy to lose: a mount change or a
@@ -185,6 +183,18 @@ $gates = @(    'scripts/test-install-render.ps1'
     # stack is down, and a gate that goes red on a clean machine is the exact
     # failure mode this runner's header warns about.
     'scripts/test-workflow-compose-wiring.ps1'
+    # ADAPTER MOUNT PARITY, registered 2026-11-30. The four pacgate_deerflow_adapter
+    # modules are bind-mounted from deploy/client-bundle/patches/ over the ones baked
+    # into the deer-flow image, so the mounted copy is the code that actually runs.
+    # A mounted file that drifts from pacgate-adapters/python/ (an edit to the
+    # package that never reaches the mount, or a stale mount left behind) means the
+    # tested code and the running code are different files - and NOTHING else in
+    # this suite compares them.
+    #
+    # It was written during the 2.2.0 upgrade and then never added here, so it had
+    # been passing on demand and guarding nothing. Same defect this file already
+    # documents for test-laya-tools: a working guard that no suite invokes.
+    'scripts/test-adapter-mount-parity.ps1'
     # Runs immediately after, and proves the guard above can actually FAIL. The
     # injection harness found two real defects a human review did not: a
     # case-insensitive -match that let a COMMENT satisfy the env check (so the
@@ -287,9 +297,9 @@ $gates = @(    'scripts/test-install-render.ps1'
     # template put the volatile {current_memory} block ahead of the
     # conversation, so the prefix changed on every update and llama.cpp could
     # never reuse it - measured 68.7 s cold on three consecutive updates vs
-    # 1.3 s once the conversation block was moved first. The conversation is
-    # also capped so the memory prompt stops reaching chat size and evicting
-    # the chat lane's cache entry. Self-contained (reads files; no docker).
+    # 1.3 s once the conversation block was moved first (upstream 2.2.0 still
+    # orders it that way, so the fork moves it back). Self-contained (reads
+    # files; no docker).
     'scripts/test-memory-prompt-stability.ps1'
     # Proves the gate above can REJECT. It went in as a blind gate twice in this
     # subsystem already, so the mutation harness is registered alongside it
@@ -625,7 +635,7 @@ $liveStackGates = @(
     # asserts the timeout chain stays configured (the defect WAS a missing config
     # value) and that the picker roster cannot drift from ollama-models.txt; the
     # live half drives a REAL generation through nginx and requires an actual
-    # assistant reply, not just HTTP 200. See deploy/DEFECT-frontend-proxy-timeout.md.
+    # assistant reply, not just HTTP 200. See deploy/defects/DEFECT-frontend-proxy-timeout.md.
     'scripts/test-model-picker-e2e.ps1'
     # The DOCUMENT GENERATION lane, registered 2026-10-13. The picker gate above
     # proves a generation is DELIVERED; this one proves a workflow actually
@@ -658,7 +668,7 @@ $liveStackGates = @(
     # made: after a `verdict=pass` sanitization, download still served the ORIGINAL file
     # with the raw identifiers, for all seven formats, because the sanitizer persists a
     # state flag rather than a sanitized artifact. See
-    # deploy/DEFECT-sanitized-content-not-served.md.
+    # deploy/defects/DEFECT-sanitized-content-not-served.md.
     #
     # Two PDF kinds are covered deliberately: an image-only scan (which must go through
     # OCR) and a PDF with a real text layer (which the converter can read). They behave
@@ -670,7 +680,7 @@ $liveStackGates = @(
     # composer, the AgentLoop, the LLM gateway, the docx tools, the matter store, or
     # the tenant storage root - and every one of those layers had a separate defect
     # this month. See the header of that script for the full assertion list, and
-    # deploy/DEFECT-agent-loop-max-rounds.md for the round-cap behaviour it pins.
+    # deploy/defects/DEFECT-agent-loop-max-rounds.md for the round-cap behaviour it pins.
     'scripts/test-document-generation-e2e.ps1'
     # officecli, registered 2026-10-14. It is enabled in deer-flow's extension config
     # and smoke counted it as one of "3 MCP servers enabled" - which was its ENTIRE
@@ -708,6 +718,25 @@ $liveStackGates = @(
     # compose.prod.yaml, while both declare `name: pacgate-ai-bundle` (same project).
     # Exits 2 when nothing is reachable, so a clean machine is not a false red.
     'scripts/test-lane-connectivity.ps1'
+    # OPENVIKING ROUND TRIP, registered 2026-11-24. Every other gate proves a
+    # lane REACHES OpenViking (or that a tool is advertised). None of them
+    # wrote a byte and read it back, so a store that answers /health but drops
+    # or corrupts writes looked identical to a healthy one - and that is the
+    # failure the 0.4.16 -> 0.5.6 migration can produce (snapshot backfill on
+    # first boot, QueueFS key persistence). The gate writes one canary file,
+    # reads it back, deletes it, and confirms it is gone. It creates no memory,
+    # session, or matter data. Exits 2 when OpenViking is down.
+    'scripts/test-openviking-roundtrip.ps1'
+    # DEER-FLOW CHECKPOINT STORE, registered 2026-11-28. Thread creation began
+    # returning 500 with "sqlite3.DatabaseError: database disk image is malformed"
+    # raised from LangGraph's checkpoint writer. Nothing in this suite watched the
+    # checkpoint store, so the stack reported healthy throughout. The real cause was
+    # NOT corruption: a reader held the file, wal_checkpoint returned busy=1, and
+    # the WAL grew to 1.17 GB until a writer saw unreadable pages. quick_check said
+    # "ok" and plain INSERTs succeeded the whole time, so only a WRITE-path probe
+    # catches this. The gate checks the WAL size, quick_check, and that a checkpoint
+    # row can actually be written. Exits 2 when deer-flow is down.
+    'scripts/test-deer-flow-checkpoints.ps1'
     # LEGAL JOURNEY, registered 2026-10-31. This is the closest thing to a real
     # acceptance test in the repo - matter -> upload -> extract -> sanitize -> review
     # gate -> KB search -> external search -> connector health -> deer-flow auth ->
@@ -719,6 +748,48 @@ $liveStackGates = @(
     # absent, exit 1 only on a real broken step. It names the first failing step
     # rather than collecting them, because once step N fails the rest is noise.
     'scripts/test-legal-journey.ps1'
+    # REVIEW LOOP, registered 2026-11-30. The gap test-legal-journey.ps1 leaves:
+    # convert, clause triage, redline and resolve were each unit-gated but never
+    # walked as one loop by any single command.
+    #
+    # It is a LIVE gate and it is deliberately HONEST about two boundaries it
+    # measured rather than assumed:
+    #   - the redline comes back in 'text' mode even from two real .docx uploads,
+    #     because pacgate-api never releases the original package for a sanitized
+    #     document and no route sets the "never" decision that would;
+    #   - therefore there is no Word redline for accept/reject to resolve, and the
+    #     script asserts the REFUSAL SHAPE and names the skip instead of printing a
+    #     green line for a step that did not run.
+    # Exit 2 when the stack, credentials or pacgate-mcp are absent; exit 1 only on a
+    # real broken step. -RequireLaya turns a missing laya into a failure for
+    # deployments that opted in.
+    'scripts/test-review-loop-journey.ps1'
+    # UPSTREAM FEATURE REACHABILITY, registered 2026-11-30. Every other gate here
+    # answers "does what we built still work?". None answers "is what we paid for
+    # actually reachable?", which is exactly why v0.3.0 could bump three upstream
+    # versions, adopt nothing, and still report a green suite.
+    #
+    # Each check performs a ROUND TRIP through the product's own surface and
+    # asserts an observed result rather than reading a config value. A block that
+    # is present but inert is PASS to a grep and nothing to a user.
+    #
+    # Exits 2 when no opt-in profile is enabled on this machine; the printed
+    # reason names the switch. See
+    # docs/superpowers/specs/2026-11-30-upstream-feature-adoption-design.md.
+    'scripts/test-upstream-features.ps1'
+    # AGENT FILE CAPABILITY, registered 2026-11-30 the hard way. A guardrails
+    # change used `allowed_tools`, which the provider reads as "permit ONLY
+    # these", and silently disabled bash/write_file/read_file/present_files plus
+    # every MCP tool. The agent answered "I encountered a guardrail restriction
+    # that prevents me from using the `write_file` tool" - and EVERY gate here
+    # stayed green, because none of them drove a run that WRITES.
+    #
+    # A suite with no file-writing run cannot tell a working agent from a
+    # crippled one. This one asks the agent to write a nonce-named file and read
+    # its own content back, and fails on the refusal shapes (guardrail denial,
+    # "not in allowlist", BLOCKED:). Mutation-tested: reintroducing the allowlist
+    # makes it fail with the exact message seen in production.
+    'scripts/test-agent-file-capability.ps1'
     # AGENT -> MCP END TO END, registered 2026-10-31. smoke-full-stack.ps1 said so
     # itself: "agent->MCP invocation NOT exercised ... there is no committed
     # agent-run E2E". Every other MCP gate proves advertisement or argument
@@ -748,6 +819,23 @@ $liveStackGates = @(
     # the check that catches a corrected file the container never picked up.
     # Exits 2 when qm is not deployed, since that is normal on a box without it.
     'scripts/test-qm-currentness.ps1'
+    # UPSTREAM DRIFT, registered 2026-11-23 - the gate that was missing.
+    #
+    # The qm pin sat 14 releases behind upstream stable and NOTHING in this repo ever
+    # asked upstream what the current version was. Every gate asked a local question
+    # (staged copy matches tracked, config agrees with the pin's manifest, container is
+    # healthy) and all of them stayed green while the dependency aged.
+    #
+    # This reports the drift and, crucially, whether the bump is CONFIG-COMPATIBLE - the
+    # only thing that decides the cost. `qm check` against our config is the honest test
+    # because it is the same command setup-qm.ps1 runs, and it aborts the client install
+    # when it fails.
+    #
+    # It exits 0 by design. A newer upstream release must not turn the suite red: that
+    # would be a gate failing on someone else's release schedule, which is how red stops
+    # meaning anything. The suite makes the drift VISIBLE; choosing when to move is a
+    # decision for the team.
+    'scripts/test-qm-upstream-drift.ps1'
     # BROWSER-ORIGIN and OAuth reachability, registered 2026-10-19.
     #
     # This is the gate whose ABSENCE let a client-facing auth breakage ship through
@@ -800,6 +888,28 @@ $liveStackGates = @(
     # It compares EVERY pinned release service at once, and exits 2 when the stack
     # is down so a clean machine is not a false red.
     'scripts/test-stack-version-coherence.ps1'
+    # Proves the gate above can REJECT, which it demonstrably could not before.
+    #
+    # It asserted `.Config.Image` - the create-time tag string - against the compose
+    # pin. Both come from the same compose file, so it was a tautology that survived
+    # the 2026-11-22 incident it exists for: `ocr-service` ran locally-built bytes
+    # under the release tag while this gate reported PASS. Reproduced on this box by
+    # re-pointing `pacgate-api:0.2.37` at `alpine:3.20`.
+    #
+    # Registered alongside the gate rather than left to a manual run, for the reason
+    # test-pdf-freshness-mutations.ps1 records: a gate whose only evidence is a green
+    # run has not been tested at all.
+    'scripts/test-coherence-mutations.ps1'
+    # THE STALE-LITERAL GUARD, registered 2026-11-23 while fixing exactly this class.
+    #
+    # Plan 035 §7.2 said this was "worth adding when someone next touches the gate
+    # harness". Then four gates were found probing the qm PORTAL port after the
+    # 0.1.18 topology deleted it - benchmark-round-trips, smoke-full-stack,
+    # test-lane-connectivity, test-legal-journey - each reporting a healthy stack as
+    # down. The guard caught two of those four that a manual sweep had missed, and
+    # fixing them turned test-legal-journey from "some lanes were NOT verified" into
+    # "all lanes verified".
+    'scripts/test-stale-literal-guard.ps1'
     # THE MCP TOOL SURFACE, registered 2026-10-23 from the same field reports.
     #
     # One AIPC lost ALL of its MCP tools and the 47-gate suite stayed green. The
@@ -819,6 +929,30 @@ $liveStackGates = @(
     # tool needs no edit here while REMOVING one still fails - the source and the
     # deployed surface cannot drift. Mutation-tested by renaming a decorator.
     'scripts/test-mcp-tool-surface.ps1'
+    # DOCX REDLINE contract, registered 2026-11-22 with pacgate_redline_*. The
+    # surface gate above proves the three redline tools are ADVERTISED; this proves
+    # the engine behind them still emits Word tracked changes that round-trip. The
+    # load-bearing assertions are that ACCEPTING every revision reproduces the
+    # revised document exactly and REJECTING every revision reproduces the original
+    # - a redline that fails either is silently wrong, because the reviewer sees a
+    # plausible diff and approves text neither document contains. It also asserts
+    # CJK granularity by SPAN (no single revision covering >=50% of the document),
+    # because the alternative engine replaced whole Chinese sentences for lack of
+    # whitespace to tokenise on. Mutation-tested: the engine's default author
+    # "Docxodus" and a whole-sentence replacement both fail it.
+    'scripts/test-docx-redline.ps1'
+    # ERROR RESULTS MUST BE ACTIONABLE, registered 2026-11-22 (plan 035 P1, idea
+    # taken from OpenDCAI/DataFlow-WebUI's `PipelineValidationIssue`, which carries
+    # `suggested_fields` + `repair_hint`). A failure that only DESCRIBES the fault
+    # leaves an agent nothing to change, so it re-issues the same call - and the
+    # measured signal here is 1,303 model calls for 16 user messages. Three shapes
+    # are locked: unconfigured service (retry is pointless -> say so), truncated
+    # clause (emit the COMPUTED split size from laya's own read/dropped numbers),
+    # and language-withheld verdict (name the substitute tool AND its arguments).
+    # Mutation-tested: renaming `"repair_hint":` to `"repair_tip":` fails it. The
+    # first version of this gate passed that mutation because the function's comment
+    # mentions the key - the assertion now strips comments and requires the JSON key.
+    'scripts/test-mcp-repair-hints.ps1'
     # MCP ARGUMENT path translation, registered 2026-10-30. `test-mcp-tool-surface`
     # proves the tools are ADVERTISED; this proves they can accept a path. The
     # measured failure was officecli returning "Could not find a part of the path"
@@ -858,6 +992,22 @@ $liveStackGates = @(
 
 
 $measurements = @(
+    # RETRIEVAL QUALITY, registered 2026-11-30. The bundle review calls this "the
+    # weakest link in the plan": every other gate proves plumbing, and none asked
+    # whether the chunk that came back is the chunk that answers the question. So
+    # a retrieval change had no way to be judged and a regression no way to be
+    # caught.
+    #
+    # It lives in MEASUREMENTS, not $gates, on purpose: it reports a quality
+    # score, and a score is a baseline to compare against, not a pass/fail line
+    # that should block a build. Its FIRST baseline is 1/6 - which is the point.
+    # The failure it catches is real and currently shipping: a query whose answer
+    # sits in one chunk of 119 returns the neighbouring contract's boilerplate.
+    #
+    # Cases are frozen in scripts/eval/kb-retrieval-cases.json, derived from the
+    # corpus by `-Derive`. Deriving them at run time from what search returns
+    # would make the eval agree with the thing it grades.
+    'scripts/test-kb-retrieval-quality.ps1'
     'scripts/audit-aipc-update-coverage.ps1'
 
     # IS THE CONTEXT-PRESSURE HINT ACTUALLY HELPING? Registered 2026-11-08.
@@ -918,7 +1068,7 @@ $measurements = @(
     # names the affected documents. A MEASUREMENT rather than a gate because the
     # code fix is forward-only: an affected row needs a human to re-sanitize or
     # delete it, and no commit can turn this green. See
-    # deploy/DEFECT-sanitized-content-not-served.md.
+    # deploy/defects/DEFECT-sanitized-content-not-served.md.
     'scripts/audit-sanitized-chunk-egress.ps1'
 
     # Is our deer-flow patch stack still coherent against upstream? The ONLY gate
@@ -1026,6 +1176,24 @@ $gates += 'scripts/test-sync-capability.ps1'
 # printed on every run, but that loop ignores exit codes by design. This wrapper
 # supplies -Strict and is what actually blocks.
 $gates += 'scripts/test-aipc-capacity-fit-strict.ps1'
+# THE INSTALL-TIME STOP FOR AN UNRUNNABLE DEFAULT, registered 2026-11-23.
+#
+# The two entries above judge the ROSTER against the 16 GB reference card. That is
+# a review-time question, and it is the wrong one at the point of install: measured
+# 2026-10-05 on a 4 GB Radeon 8060S, every active entry was over-cap while the
+# suite reported FITS, because it was judging a card that was not present.
+#
+# `models[0]` is also not a roster preference. It is the default a new session
+# starts with, so an over-cap default is a stack that cannot answer its first
+# question - and it fails three stages later as an agent crash, not as a capacity
+# error. deploy/client-bundle/install.ps1 now STOPS on that host unless the
+# operator passes -AllowCloudDefault (options C, then B opt-in; verified report
+# 7.1).
+#
+# This gate proves that stop actually stops, and that the opt-in stays opt-in - a
+# client must never start sending prompts to ollama.com because an installer
+# decided its GPU was small.
+$gates += 'scripts/test-model-default-capacity.ps1'
 # SKILLS AND WORKFLOW TEMPLATES, registered 2026-10-19.
 #
 # These are declared must-haves on every machine, and NOTHING asserted them. The
@@ -1070,6 +1238,26 @@ $gates += 'scripts/test-skills-and-templates.ps1'
 # E5 no seed declares a partial allowed-tools
 # E6 live: the running stack loads the seeds with the surface intact
 $gates += 'scripts/test-skill-evolution.ps1'
+
+# LAYA DECISION ENGINE, registered 2026-11-29.
+#
+# This gate existed and worked - 43 assertions covering the baked weights, the
+# dual-form abstention handling, the truncation guard, and a live English
+# round-trip - but it was in NO suite array, so the runner never invoked it. A
+# working guard nobody calls is the same as no guard: the laya service could
+# regress, or lose the profile wiring entirely, and the suite would stay green.
+#
+# Safe to run on a machine that never opted in: with no laya container at all it
+# SKIPs the live block and exits 0. An existing-but-stopped container is a FAIL,
+# which is correct - that means the profile was enabled and the service died,
+# most often a cache missing a checkpoint LAYA_MODELS names.
+#
+# L1-L10 static: the tools ship, the profile is declared, the weights are baked
+#               and no mount shadows them, every configured checkpoint loads
+# L11 abstention survives the round trip; a partial read is never presented as a
+#               verdict
+# live: an English clause actually comes back graded
+$gates += 'scripts/test-laya-tools.ps1'
 
 $failed = @()
 

@@ -69,7 +69,27 @@ function Git {
     # pathspec 'work', the commit failed, and CASE 4's fixture silently stopped
     # creating the divergence it claimed to test. Adding the argument to the
     # ArgumentList collection passes it as one entry, so spaces are preserved.
-    foreach ($a in $GitArgs) { $psi.ArgumentList.Add($a) }
+    #
+    # ArgumentList DOES NOT EXIST ON WINDOWS POWERSHELL 5.1 (it arrived with
+    # ProcessStartInfo in .NET Core / PS 6). Under 5.1 the property is $null, so
+    # `.Add()` threw `You cannot call a method on a null-valued expression`, the
+    # helper returned nothing, and every CASE read a null result. That did not fail
+    # the gate - it HUNG the whole suite: run-all-checks.ps1 launches gates with
+    # powershell.exe (5.1) and the parent waited forever on the broken child.
+    # Measured 2026-10-05: the suite sat ~40 min having run two gates, with 1.5
+    # CPU-seconds consumed.
+    #
+    # So: use ArgumentList when it exists, and otherwise quote explicitly for the
+    # legacy `Arguments` string. Both branches keep a spaced argument as ONE argv
+    # entry, which is the property that matters here.
+    if ($psi.PSObject.Properties.Match('ArgumentList').Count -gt 0) {
+        foreach ($a in $GitArgs) { $psi.ArgumentList.Add($a) }
+    } else {
+        $quoted = foreach ($a in $GitArgs) {
+            if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
+        }
+        $psi.Arguments = ($quoted -join ' ')
+    }
     $psi.WorkingDirectory = $Dir
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -185,6 +205,34 @@ try {
     Check 'warned about local changes' ($out3 -match 'local changes')
     Check 'did NOT fast-forward over the edit' (-not ($out3 -match 'Repo updated'))
     Check 'named the dirty file' ($out3 -match 'VERSION.txt')
+    Write-Host ''
+
+    # ── CASE 5: untracked file -> must NOT block the repo refresh ───────────
+    #
+    # WHY THIS EXISTS. The dirty guard used a bare `git status --porcelain`, which
+    # lists UNTRACKED files. A clean install leaves several - deer-flow's rendered
+    # extensions config, qm's staged .env, log and data directories - so every
+    # `-Update` on a real AIPC saw a "dirty tree", refused to refresh the repo, and
+    # said nothing was wrong. Fixed by `--untracked-files=no` (commit c4f87e1).
+    #
+    # That flag was then removed by an unrelated commit (7fb5cd5, 2026-11-29) while
+    # its own comment still claimed it was there, and NO assertion failed - every
+    # existing case uses a TRACKED edit, so nothing exercised the difference. This
+    # case is the one that fails when the flag is missing.
+    Write-Host 'CASE 5: untracked file present -> update still proceeds'
+    $c5 = New-Clone 'untracked'
+    Publish-Change $c5.Upstream 'v2'
+    'scratch output, never committed' | Set-Content "$($c5.Clone)\scratch-untracked.txt"
+    $untrackedBefore = (Git $c5.Clone @('status','--porcelain','--untracked-files=normal')) -match 'scratch-untracked'
+    Check 'fixture: the file really is untracked' $untrackedBefore
+    $out5 = Run-Installer $c5.Clone
+    $ver5 = (Get-Content "$($c5.Clone)\VERSION.txt" -Raw).Trim()
+    # The assertion that matters: with --untracked-files=no the tree reads clean and
+    # the refresh happens. Without it, this is 'v1' and the warning fires instead.
+    Check 'untracked file did NOT block the refresh' ($out5 -match 'Repo updated') "output did not contain 'Repo updated' - the dirty guard is treating untracked files as local changes"
+    Check 'worktree actually advanced' ($ver5 -eq 'v2') "VERSION=$ver5"
+    Check 'did NOT warn about local changes' (-not ($out5 -match 'local changes'))
+    Check 'the untracked file SURVIVED' (Test-Path "$($c5.Clone)\scratch-untracked.txt")
     Write-Host ''
 
     # ── CASE 4: diverged -> refuse to merge ─────────────────────────────────

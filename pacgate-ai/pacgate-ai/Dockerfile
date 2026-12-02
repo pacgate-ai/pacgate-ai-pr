@@ -7,6 +7,25 @@ FROM rust:1.94-bookworm AS builder
 
 WORKDIR /build
 
+# Source revision, so the running process can report WHICH commit it is
+# (`option_env!("PAC_SOURCE_REVISION")` in pacgate-api, read at COMPILE time).
+#
+# It MUST be declared before the `cargo build` below: `option_env!` is a
+# compile-time macro, so the value has to be in the environment of the compiler
+# invocation, not only of the final image. Declaring it later would leave the
+# constant baked as its default "unknown".
+#
+# Verified working 2026-11-30 on `pacgate-api:0.3.1-resolve`:
+#   GET /build-info -> {"revision":"968a76f","version":"0.3.0"}
+# The revision matched the commit passed to `--build-arg`; the version only read
+# 0.3.0 because Cargo.toml had not been bumped yet at build time.
+#
+# An ARG, not only a LABEL: a label can only echo what was asked for, while this
+# comes from the process itself. Defaults to "unknown" rather than a wrong value
+# when unset - the Dockerfile is also built outside CI, where no SHA is known.
+ARG PAC_SOURCE_REVISION=unknown
+ENV PAC_SOURCE_REVISION=${PAC_SOURCE_REVISION}
+
 # Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -15,16 +34,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy the entire workspace
 COPY . .
-
-# Source revision, so the running process can report WHICH commit it is.
-#
-# An ARG, not a LABEL: the api reports this at runtime, and the whole point of
-# a staleness marker is to catch the case where the deployed tag and the running
-# binary disagree. A label can only echo what was asked for; this comes from the
-# process itself. Defaults to "unknown" rather than a wrong value when unset -
-# the Dockerfile is also built outside CI, where no SHA is known.
-ARG PAC_SOURCE_REVISION=unknown
-ENV PAC_SOURCE_REVISION=${PAC_SOURCE_REVISION}
 
 # Build the API server binary
 RUN cargo build --release --bin pacgate-server && \
@@ -79,19 +88,6 @@ RUN set -eux; \
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
-
-# Source revision, so the running process can report WHICH commit it is.
-#
-# This MUST be re-declared here. `ARG` and `ENV` do not cross a `FROM`
-# boundary: the declaration in the builder stage above is scoped to that stage
-# and is gone by the time this one starts. Measured 2026-11-09 - a build with
-# `--build-arg PAC_SOURCE_REVISION=<sha>` produced an image whose runtime
-# `$PAC_SOURCE_REVISION` was EMPTY, so the staleness marker the comment above
-# promises never reached the process it exists to describe. The api reports
-# "unknown" (or nothing) and a deployed tag can silently disagree with the
-# binary, which is the exact failure the marker was added to catch.
-ARG PAC_SOURCE_REVISION=unknown
-ENV PAC_SOURCE_REVISION=${PAC_SOURCE_REVISION}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \

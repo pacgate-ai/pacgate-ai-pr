@@ -4,14 +4,54 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
 
 **中文文档：** [README-ZH.md](README-ZH.md) | [员工使用手册](docs/PACGATE-LAW-STAFF-HANDBOOK-ZH.md)
 
-## Release: v0.2.35 (2026-11-15)
+## Release: v0.3.9 (2026-12-02)
+
+- **DOCX redlines with native Word tracked changes.** Three new MCP tools —
+  `pacgate_redline_compare`, `pacgate_redline_accept`, `pacgate_redline_reject` —
+  turn two stored documents into a `.docx` carrying real `<w:ins>`/`<w:del>`
+  markup, so a reviewing lawyer accepts or rejects each change in Word rather than
+  reading a narrative diff. The pacgate-mcp bridge now exposes **29 tools, up from
+  26**.
+  - **The artifact is verified before it is returned.** `compare()` asserts that
+    accepting every revision reproduces the revised document exactly and rejecting
+    every revision reproduces the original exactly. A redline that fails either is
+    **refused**, not returned, because the failure is invisible to the reviewer:
+    they see a plausible diff and approve text that neither document contains.
+  - **Chinese is supported at clause granularity.** Measured on a Chinese contract
+    clause, revisions land on the changed token, not the sentence: `12`→`11`,
+    `31`→`30`, `壹`→`贰`, an inserted `五`, and `专用`→`普通`. The alternative
+    library evaluated (`redlines`) replaced the **entire sentence** on CJK input
+    because Chinese has no whitespace to tokenise on.
+  - **Engine and licence.** `docx-scalpel` 0.13.0 (MIT), the Python client for
+    Docxodus. Pinned exactly; it ships a self-contained manylinux wheel.
+- **Failure results now say what to do next.** Every pacgate-mcp error shape
+  carries a `repair_hint`: the unconfigured-service result names the env vars and
+  states that retrying is pointless; a truncated clause reports the **computed**
+  split size (`suggested_max_chars`, `fraction_read`, `suggested_parts`) derived
+  from laya's own token counts; a language-withheld verdict names the substitute
+  tool **and its arguments**. A failure that only describes the fault leaves an
+  agent nothing to change, so it re-issues the same call.
+- **Two new gates.** `test-docx-redline.ps1` (8 assertions: engine present in the
+  image, real `w:ins`/`w:del`, both round-trip directions, author not the engine
+  default, CJK granularity measured by span) and `test-mcp-repair-hints.ps1`
+  (26 assertions, mutation-verified). Both run in `run-all-checks.ps1`.
+- **Image note for operators.** `pacgate-mcp` now requires `libicu`. The bundled
+  .NET host aborts with *"Couldn't find a valid ICU package installed on the
+  system"* on a bare `python:3.12-slim`, so the Dockerfile installs
+  `libicu-dev libssl3 libstdc++6 ca-certificates`. Do not strip that layer, and do
+  not switch this image to Alpine — the wheel is `manylinux_2_28_x86_64`.
+- **What a client must do.** Pull the new tags (below) and recreate
+  `pacgate-mcp`. No API surface changed, no schema, no config. Existing redline-free
+  document workflows are untouched.
+
+## Release: v0.3.9 (2026-12-02)
 
 - **The verifier no longer treats a model guess as proof of residue.** `verdict()` returned `Block` for ANY surviving span, so a `MatchSource::Model` span was decisive on its own. The circularity: `verify()` re-runs the detectors over the REDACTED text, so a model detector can re-fire on text the redactor already replaced, or on a fragment beside it, and `VerifyScope::inside_placeholder` only excludes a span wholly inside one placeholder. A guess about text that is no longer there became the reason to refuse the whole document. The split is now by **evidence**: a rule match (checksum, pattern, context) is structural and still blocks unconditionally; a model match is a guess and may not. Model spans stay in `residue` and `notes`, so a reviewer still sees them.
 - **What it unblocks.** Documents that were `blocked` on model-only evidence now pass sanitization. Measured on the dev box before the fix: **397 of 868 chunks across four documents**, including 合规律师实用Prompts指南 (144), 基金律师实用Prompts指南 (108) and presented-pacgate-ai-平台实战教程 (73 docx + 70 pdf). The surviving spans the ledger named were a textbook placeholder name (张三), a registered connector name (yuandian), and public bodies (黄山市人民政府, 保定市国资委, 平潭综合实验区国有资产管理局) - none of them client identity.
-- **What a client must do.** Pull `ghcr.io/jzkk720/pacgate-api:0.2.35` and **re-sanitize** the affected documents: `POST /api/documents/:id/sanitize-rescan`. The verdict is computed at sanitize time and stored, so existing `blocked` rows stay blocked until re-sanitized - pulling the image alone does not release them.
+- **What a client must do.** Pull `ghcr.io/jzkk720/pacgate-api:0.3.9` and **re-sanitize** the affected documents: `POST /api/documents/:id/sanitize` with `{"data_level":"T3"}`. The verdict is computed at sanitize time and stored, so existing `blocked` rows stay blocked until re-sanitized - pulling the image alone does not release them. Use `/sanitize`, **not** `/sanitize-rescan`: the rescan is a read-only inspection that reports `chunks_offending` and promotes nothing.
 - **What did NOT change.** No API surface, no schema, no config, no new endpoint. This is a verdict-rule fix. Every other running image is unchanged in content and is rebuilt only because the pipeline has no per-path filter.
 
-### Carried from v0.2.34 (the previous release, unchanged here)
+### Carried from v0.3.9 (unchanged, still in force)
 
 The following shipped in 0.2.34 and remain in force. They are listed under their own
 heading rather than repeated as 0.2.35 changes.
@@ -35,11 +75,11 @@ heading rather than repeated as 0.2.35 changes.
 - RAG retrieval (pgvector + tsvector + Ollama embeddings, T1-T4 data level filtering) — fully on-device
 - OpenViking memory lane: ov-remember / ov-search / ov-read bridge via qm, MCP recall in deer-flow
 - Auth (JWT + argon2 + SOUL resolver middleware)
-- pacgate-api image: `ghcr.io/jzkk720/pacgate-api:0.2.35` (public; LLM router honors `OLLAMA_BASE_URL`, per-tenant model overrides)
-- deer-flow wrapper image: `ghcr.io/jzkk720/deer-flow-pacgate:0.2.35` (public)
-- pacgate-mcp bridge image: `ghcr.io/jzkk720/pacgate-mcp:0.2.35` (public; exposes 26 MCP tools incl. documents/workflows)
-- deer-flow frontend wrapper image: `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.2.35` (public; gateway URL baked in at build time)
-- OCR service image: `ghcr.io/jzkk720/ocr-service:0.2.35` (public; PaddleOCR extraction, first-class since 0.1.16)
+- pacgate-api image: `ghcr.io/jzkk720/pacgate-api:0.3.9` (public; LLM router honors `OLLAMA_BASE_URL`, per-tenant model overrides)
+- deer-flow wrapper image: `ghcr.io/jzkk720/deer-flow-pacgate:0.3.9` (public)
+- pacgate-mcp bridge image: `ghcr.io/jzkk720/pacgate-mcp:0.3.9` (public; exposes **29** MCP tools incl. documents/workflows and DOCX redlines)
+- deer-flow frontend wrapper image: `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9` (public; gateway URL baked in at build time)
+- OCR service image: `ghcr.io/jzkk720/ocr-service:0.3.9` (public; PaddleOCR extraction, first-class since 0.1.16)
 - qm collaboration bridge validated (Python CLI, HARNESS=pi, real Ollama)
 - Client deployment bundle checked in at `deploy/client-bundle/` — fresh-clone install path verified
 - Knowledge graph: 935 nodes, 2220 edges, 49 communities
@@ -63,15 +103,27 @@ Read `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` for the full step-by-step install guid
 ## Architecture
 
 ```
-nginx :8081
-├── /          -> pacgate-api :8080 (Rust, Axum)
-├── /api/      -> pacgate-api :8080
-├── /research/ -> deer-flow :8001 (Python, LangGraph)
-└── qm :8182   -> (separate, via qm up)
+nginx :8089
+├── /          -> deer-flow-frontend :3000 (Next.js research UI)
+├── /research/ -> deer-flow-frontend :3000 (documented alias)
+├── /pacgate/  -> pacgate-api :8080 (Rust, Axum; metadata + documents)
+├── /version   -> pacgate-api :8080/build-info (staleness marker)
+└── /api/memory-> deer-flow :8001 (gateway)
 
-Postgres :5432 (metadata DB)
+Sibling surfaces on the same host:
+  qm        :8182  single front door (core); separate `qm` lifecycle
+  openviking:1933  memory, shared by deer-flow and qm
+  laya      :8000  OPTIONAL decision engine, profile `laya`, no host port
+  deer-flow :8090  frontend published directly for asset loading
+
+Postgres :5432 (metadata DB, pacgate-db)
 Ollama :11434 (native, GPU/NPU)
 ```
+
+`laya` is not in the default stack: it carries a 1.2 GB checkpoint, so it is
+profile-gated and `install.ps1` only includes the profile when laya is already
+present. Without it, `pacgate_clause_risk` / `pacgate_clause_flags` return
+`available: false` with the exact enable command, and nothing else degrades.
 
 Both AIPC machines run the full stack identically. Each machine is independently operational.
 
@@ -79,7 +131,7 @@ Both AIPC machines run the full stack identically. Each machine is independently
 
 | Path | Purpose |
 |------|---------|
-| `pacgate-ai/crates/` | Rust workspace (12 crates) |
+| `pacgate-ai/crates/` | Rust workspace (13 crates) + 4 wasm crates under `pacgate-ai/wasm-crates/` |
 | `pacgate-adapters/python/` | deer-flow adapter (176 lines) |
 | `pacgate-adapters/typescript/` | qm contract library (8 tests) |
 | `deploy/client-bundle/` | Client deployment bundle (compose, install.ps1, nginx, qm bootstrap) |
@@ -88,6 +140,7 @@ Both AIPC machines run the full stack identically. Each machine is independently
 | `deploy/qm-pacgate/` | qm deployment directory (config, sandbox, bridge tool) |
 | `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` | Two-AIPC step-by-step install guide |
 | `deploy/SETUP-AND-OPERATIONS.md` | Full 3-day on-site installation guide |
+| `deploy/LAYA-USAGE.md` | How to use the laya decision engine: when, how much weight, abstention rules |
 | `deploy/DEPLOYMENT-GUIDE.md` | Engineer-level deployment details |
 | `docs/PACGATE-LAW-STAFF-HANDBOOK.md` | Non-technical staff user guide (EN; ZH + PDF alongside) |
 | `docs/LOCAL-FIRST-LEGAL-AI-STACK-REFERENCE.md` | Bilingual (EN/ZH) technical reference for the legal-agent chain, figures included; DOCX + PDF rendered by `scripts/render_legal_ai_reference.py` |
@@ -104,11 +157,11 @@ Pacgate runtime images are **public** (anonymous pull verified). The source repo
 
 | Image | Contents | Base |
 |-------|----------|------|
-| `ghcr.io/jzkk720/pacgate-api:0.2.35` | Rust binary + SQL migrations | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
-| `ghcr.io/jzkk720/pacgate-mcp:0.2.35` | pacgate-api MCP bridge (26 tools incl. documents/workflows) | `python:3.12-slim` |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.2.35` | deer-flow backend + Python adapter | `ghcr.io/bytedance/deer-flow-backend` (pinned SHA) |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.2.35` | deer-flow Next.js research UI (gateway URL baked in) | `node:22-alpine` |
-| `ghcr.io/jzkk720/ocr-service:0.2.35` | PaddleOCR extraction service (first-class since 0.1.16) | `python:3.12-slim` |
+| `ghcr.io/jzkk720/pacgate-api:0.3.9` | Rust binary + SQL migrations | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.9` | pacgate-api MCP bridge (**29** tools incl. documents/workflows/redlines) | `python:3.12-slim` + `libicu` |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.9` | deer-flow backend + Python adapter | `ghcr.io/bytedance/deer-flow-backend` (pinned SHA) |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9` | deer-flow Next.js research UI (gateway URL baked in) | `node:22-alpine` |
+| `ghcr.io/jzkk720/ocr-service:0.3.9` | PaddleOCR extraction service (first-class since 0.1.16) | `python:3.12-slim` |
 
 Every image also carries `:latest`, kept in lockstep with the version tag.
 
@@ -139,6 +192,66 @@ TypeScript adapter tests:
 cd pacgate-adapters/typescript
 npm test
 ```
+
+### End-to-end journeys against a running stack
+
+Two commands worth knowing, because "the unit gates pass" is not "the product
+works":
+
+```powershell
+pwsh -File scripts/test-legal-journey.ps1        # matter -> upload -> OCR -> sanitize
+                                                 #   -> review gate -> search -> deer-flow
+                                                 #   -> qm -> OpenViking recall
+pwsh -File scripts/test-review-loop-journey.ps1  # convert -> clause triage (laya)
+                                                 #   -> redline -> resolve
+```
+
+Both are live-stack gates and both exit **2 (CANNOT CHECK)** rather than 1 when
+the stack or credentials are absent, so a machine without a deployment is not a
+false red. `test-review-loop-journey` prints any step it could not exercise under
+"not exercised" — the redline resolve step is one on any stack running a
+`pacgate-api` image that predates the route, and
+`deploy/defects/DEFECT-word-redline-unreachable.md` says why rather than leaving
+it as a blank.
+
+The redline behind that step is rendered by `pacgate-api`
+(`GET /api/documents/:id/redline/:other_id`): a plain `.docx` carrying
+`w:ins`/`w:del`, built from the **sanitized** text of both documents, so nothing
+unredacted leaves the machine. Accepting every revision yields the revised text;
+rejecting every revision yields the base.
+
+`scripts/run-all-checks.ps1` runs every gate in one pass (72 gates plus 30
+live-stack gates).
+
+### Retrieval quality is now measured, not assumed
+
+`scripts/test-kb-retrieval-quality.ps1` scores a frozen golden set
+(`scripts/eval/kb-retrieval-cases.json`, 22 cases across 18 intents) against a
+live `pacgate-api`. Each case records `answer_chunks`, how many chunks in the
+matter contain the expected text, so a bare total cannot be read as a quality
+claim: an answer present in 23 chunks is nearly unavoidable, one present in a
+single chunk is the real test. The script prints a `hard subset` line for the
+cases whose answer exists in three chunks or fewer.
+
+**Measured 2026-11-30, same corpus, same cases, same `top_k=20`:**
+
+| build | score |
+| --- | --- |
+| `v0.3.0` (weighted-sum fusion, dead keyword leg) | 13/22 |
+| `0.3.1` (bigram OR + IDF, RRF) | 20/20 scored |
+
+**Two of the original 22 cases are excluded, not passed.** Their expected text
+is `甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。` and its 12月31日 twin,
+which share **no bigram** with `约定的付款或履约时间是什么` - they say 支付 not
+付款, and never 约定 / 履约 / 时间. Measured: absent from the lexical candidate
+set entirely, and a six-variant synonym-expanded RRF reached only rank 41 of 44.
+Those are broken cases, not a ranker shortfall, and the eval now reports them as
+`[ORACLE]` with the reason rather than as regressions.
+
+One further caveat: the payment-date case that *does* pass passes because its
+rank-1 hit is a **signature page** (`... 日期：2026年11月20日`), not a payment
+clause. So "payment timing is retrievable" is not something this set demonstrates,
+and the case file says so.
 
 ## License
 

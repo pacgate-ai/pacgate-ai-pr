@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   pacgate-api:
-    image: ghcr.io/jzkk720/pacgate-api:0.2.35
+    image: ghcr.io/jzkk720/pacgate-api:0.3.9
     healthcheck:
       # No curl and no wget in this image (measured 2026-10-14), so the probe
       # uses bash's /dev/tcp. /health is the one route that needs no auth
@@ -69,7 +69,7 @@ services:
       # Self-registration gate. CLOSED on the client stack. Mirrors
       # compose.prod.yaml - both files define this service, so both need it, or
       # the file that is not running will silently diverge.
-      # See deploy/DEFECT-pacgate-api-open-registration.md.
+      # See deploy/defects/DEFECT-pacgate-api-open-registration.md.
       PACGATE_ALLOW_REGISTRATION: "false"
       PACGATE_JWT_SECRET: ${PACGATE_JWT_SECRET}
       PACGATE_DEFAULT_TENANT: ${PACGATE_TENANT_ID:-default-firm}
@@ -96,7 +96,7 @@ services:
       # only its 10 built-in Rust definitions: workflows.rs takes the
       # `unwrap_or_else(list_workflows)` branch when workflows_dir is None.
       # Measured 10 -> 222 with it set. Mirrors compose.prod.yaml.
-      # See deploy/DEFECT-workflow-mount-wrong-service.md.
+      # See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
       WORKFLOWS_DIR: /app/workflows
       # Workflow tier model tags. These live here, not in the Rust source, because
       # the roster is a property of the machine and the repo cannot observe it.
@@ -120,6 +120,10 @@ services:
       # installer writes it into .env instead of this default.
       PACGATE_MODEL_MID: ${PACGATE_MODEL_MID:-nemotron-3.5-bolt:e4b-q8_0}
       PACGATE_MODEL_LOW: ${PACGATE_MODEL_LOW:-nemotron-3.5-bolt:e4b-q8_0}
+      # AG-UI (agent<->client streaming). On by default for the same reason as
+      # compose.prod.yaml: the route is auth-gated and must not ship as a silent
+      # 404. Off-switch: PACGATE_AGUI_ENABLED=0.
+      PACGATE_AGUI_ENABLED: ${PACGATE_AGUI_ENABLED:-1}
       RUST_LOG: info
     # Load ALL secrets from .env so pacgate-search's default_router() can read
     # the connector API keys (YUANDIAN_API_KEY, PKULAW_API_KEY, QCC_API_KEY,
@@ -137,7 +141,7 @@ services:
     restart: unless-stopped
 
   deer-flow:
-    image: ghcr.io/jzkk720/deer-flow-pacgate:0.2.35
+    image: ghcr.io/jzkk720/deer-flow-pacgate:0.3.9
     healthcheck:
       # :8001 is the gateway nginx proxies to; /health verified 200.
       test:
@@ -155,6 +159,7 @@ services:
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
       PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
       PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
+      PACGATE_MCP_ACTOR_TOKENS: ${PACGATE_MCP_ACTOR_TOKENS:-}
       PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
@@ -196,8 +201,11 @@ services:
       - ./patches/deer-flow-artifacts.py:/app/backend/app/gateway/routers/artifacts.py:ro
       # Pacgate: default multitask_strategy to "interrupt" so a new message
       # during a long agent run cancels the stale run instead of returning
-      # 409 Conflict to the user.
-      - ./patches/deer-flow-thread-runs.py:/app/backend/app/gateway/routers/thread_runs.py:ro
+      # 409 Conflict to the user. 2.2.0 moved RunCreateRequest (and the
+      # multitask_strategy default) into app/gateway/run_models.py, so the
+      # whole-module thread_runs.py fork is gone and only the model is
+      # patched here.
+      - ./patches/pacgate-run-models.py:/app/backend/app/gateway/run_models.py:ro
       # Pacgate: populate extension/modified/original_filename in the upload
       # response and enrich the upload listing with markdown metadata + original
       # filename, so clients can read/analyze converted docs reliably.
@@ -205,16 +213,7 @@ services:
       # Pacgate: gate self-registration (mirrors upstream 2.1.0 auth.local.allow_registration)
       - ./patches/deer-flow-auth.py:/app/backend/app/gateway/routers/auth.py:ro
       - ./patches/deer-flow-auth-errors.py:/app/backend/app/gateway/auth/errors.py:ro
-      # Pacgate: gate self-registration on the uploads middleware too (mirrors
-      # upstream 2.1.0 auth.local.allow_registration). A5 parity: both files mount it.
-      - ./patches/deer-flow-uploads-middleware.py:/app/backend/packages/harness/deerflow/agents/middlewares/uploads_middleware.py:ro
-      # Pacgate: gate self-registration (mirrors upstream 2.1.0 auth.local.allow_registration)
-      # on thread 4de2965b: the detour cost ~75 super-steps after the work was done.
-      - ./patches/deer-flow-sandbox-tools.py:/app/backend/packages/harness/deerflow/sandbox/tools.py:ro
-      # Pacgate 2026-10-07: mirror max_tokens into extra_body for Ollama targets
-      # on essentially every turn of a research run. Person and organisation NAMES
-      # stay permitted by design. See deer-flow-memory-updater.py.
-      - ./patches/deer-flow-memory-updater.py:/app/backend/packages/harness/deerflow/agents/memory/updater.py:ro      # Pacgate: require `description` on write_file/str_replace in the agent
+      # Pacgate: require `description` on write_file/str_replace in the agent
       # system prompt, so the model never drops a required arg and loops on
       # "description: Field required".
       - ./patches/deer-flow-prompt.py:/app/backend/packages/harness/deerflow/agents/lead_agent/prompt.py:ro
@@ -233,18 +232,11 @@ services:
       # plus 4746a257 (#4295 evict/reset cleanup). See compose.prod.yaml for the
       # measured evidence and the removal condition - which is NOT "v2.1.0 has
       # these commits" (it does not; it scopes per run instead).
-      - ./patches/deer-flow-loop-detection.py:/app/backend/packages/harness/deerflow/agents/middlewares/loop_detection_middleware.py:ro
+      # 2026-11-24 (2.2.0): mount dropped - loop_detection_middleware.py was rewritten upstream in v2.2.0 (per-run keyed counters).
       - ./patches/deer-flow-sandbox-audit.py:/app/backend/packages/harness/deerflow/agents/middlewares/sandbox_audit_middleware.py:ro
-      # Pacgate 2026-10-28: clamp the lead-agent recursion budget so a thrashing
-      # run stops early instead of burning 1000 supersteps and ~3M tokens. See
-      # the longer note in compose.prod.yaml.
-      # Pacgate 2026-11-07: the clamp is only half of it - measured 22
-      # GraphRecursionErrors, every client-budgeted one at exactly 1000, while the
-      # deepest SUCCESS whose checkpoints were retained used 937 of its 1000. 1000 was
-      # not a budget but the next ceiling, so the patch now also applies a FLOOR
-      # (default 2000, DEERFLOW_MIN_RECURSION_LIMIT) that a client cannot undercut.
-      # Details and measurements are in compose.prod.yaml beside the same mount.
-      - ./patches/deer-flow-run-recursion-cap.py:/app/backend/app/gateway/services.py:ro
+      # 2026-11-24 (2.2.0): recursion clamp is now upstream's. recursion_limit /
+      # max_recursion_limit live in the shipped config (2000 ceiling); the gateway
+      # clamps client values at the call site. See compose.prod.yaml for the measurements.
       # Pacgate 2026-10-07: mirror max_tokens into extra_body for Ollama targets
       # (langchain-openai renames it to max_completion_tokens, which Ollama's
       # /v1 endpoint ignores - background calls then generate to EOS and hog
@@ -258,7 +250,7 @@ services:
       # Pacgate 2026-11-06: strip pymupdf4llm's inline HTML (<mark>/<br>) from
       # heading titles before they reach the agent's "Document outline" prompt
       # section. See the longer note in compose.prod.yaml.
-      - ./patches/deer-flow-file-conversion.py:/app/backend/packages/harness/deerflow/utils/file_conversion.py:ro
+      - ./patches/deer-flow-file-outline.py:/app/backend/packages/harness/deerflow/utils/file_outline.py:ro
       # Pacgate (hang fix 2026-10-06): bound the non-streaming title ainvoke()
       # and make CancelledError fall back instead of freezing the pregel loop
       # (run df600939: no output for 11 minutes; only STOP recovered it).
@@ -273,13 +265,8 @@ services:
       # deliverables land in tenants/<t>/matters/<m>/docs/ instead of the
       # container-internal per-thread outputs dir (lost on image rebuild).
       - ./patches/deer-flow-present-file.py:/app/backend/packages/harness/deerflow/tools/builtins/present_file_tool.py:ro
-      # Pacgate 2026-10-08: prefix-aware skill allowed-tools matching. Skills
-      # declare bare MCP server names (pkulaw, yuandian-law, pacgate) but tool
-      # names are prefixed (pkulaw_*, pacgate_pacgate_*); exact-match filtering
-      # dropped ALL 137 MCP tools once any skill declared allowed-tools (agent
-      # left with bash/read_file only). The patch matches exact or
-      # "<normalized-declaration>_" prefixes.
-      - ./patches/deer-flow-tool-policy.py:/app/backend/packages/harness/deerflow/skills/tool_policy.py:ro
+      # 2026-11-24 (2.2.0): tool-policy mount dropped - upstream deleted tool_policy.py
+      # in #6935; allowed-tools is now metadata only, not a filter.
       # Pacgate 2026-10-21: make tool_search deferral TRANSPARENT.
       #
       # tool_search was shipped disabled because deferral produced a "deferred,
@@ -306,25 +293,21 @@ services:
       # (*/evals/fixtures/) from skill discovery - they are test data, not
       # user-facing skills (5 phantom skills, one with an empty allowed-tools).
       - ./patches/deer-flow-skill-storage.py:/app/backend/packages/harness/deerflow/skills/storage/skill_storage.py:ro
-      # Pacgate 2026-10-25: refuse to fall back to FileMemoryStorage when a
-      # storage class WAS configured. Upstream degrades silently on any
-      # exception, which would move matter memory off the pacgate-api
-      # sanitization gate while every health check still reports green.
-      - ./patches/deer-flow-memory-storage.py:/app/backend/packages/harness/deerflow/agents/memory/storage.py:ro
-      # Pacgate 2026-10-26: bound the memory lane's input and stabilize its
-      # prompt prefix. The template put the volatile `{current_memory}` block
-      # ahead of the conversation, so the prefix changed on every update and
-      # llama.cpp could never reuse it - measured 68.7 s cold on three
-      # consecutive updates vs 0.5 s when the prefix was held constant. The
-      # conversation block is now first (append-only, therefore stable) and the
-      # memory block last, and the conversation is capped at 16k chars / 40
-      # messages so it stops evicting the chat lane's cache entry.
-      - ./patches/deer-flow-memory-prompt.py:/app/backend/packages/harness/deerflow/agents/memory/prompt.py:ro
+      # 2026-11-24 (2.2.0): memory-storage mount dropped - the module moved to
+      # backends/deermem/core/storage.py. The guarantee is now carried by the
+      # pluggable backend: matter memory goes through pacgate-api via
+      # matter_memory.py (If-Match + 422), and create_storage() refuses an
+      # unresolvable storage_class instead of degrading silently.
+      # 2026-11-24 (2.2.0): memory-prompt mount dropped - the module moved to
+      # backends/deermem/deermem/core/prompt.py. The 2.2.0 prompt assembly needs
+      # re-measuring before the 68.7s -> 0.5s prefix-cache win can be claimed; do
+      # not re-add a fork of that file without re-measuring.
       # Pacgate: normalize hyphens to underscores in the MCP server-name tool
-      # prefix. MCP server keys like "yuandian-law" produce tool names
-      # "yuandian-law_yuandian_rh_ft_search" that models hallucinate as
-      # "yuandian_law_yuandian_rh_ft_search", causing "not a valid tool" loops.
-      # Function names must be underscore-separated for reliable tool-calling.
+      # prefix. The vendored langchain-mcp-adapters 0.2.2 has no hook for this;
+      # the file is byte-identical to the image's copy except for that hunk.
+      # NOT a place to carry anything else - every other delta belongs in an
+      # mcpInterceptors entry (see virtual_path_interceptor.py) so it survives
+      # an adapter upgrade instead of silently replacing the whole module.
       - ./patches/langchain-mcp-tools.py:/app/backend/.venv/lib/python3.12/site-packages/langchain_mcp_adapters/tools.py:ro
       # Pacgate (2026-10-11): raise MCP HTTP client timeouts. The MCP SDK
       # defaults (30s connect/write/pool, 300s read) killed long tool calls:
@@ -344,7 +327,7 @@ services:
       # index of tool names, paths/urls and section headings to the summary.
       # It stores NO message bodies on purpose: a second unscoped copy of matter
       # conversation is what this repo refuses elsewhere.
-      # See deploy/DEFECT-summarization-recovery.md and
+      # See deploy/defects/DEFECT-summarization-recovery.md and
       # scripts/test-summarization-recovery.ps1.
       - ./patches/deer-flow-summarization-recovery.py:/app/backend/packages/harness/deerflow/agents/middlewares/summarization_middleware.py:ro
       # Pacgate (401 fix 2026-10-09): re-login on 401 in the pacgate adapter.
@@ -358,17 +341,25 @@ services:
       # frontend's formatTimeAgo("") threw RangeError: Invalid time value,
       # killing the settings memory card. Bind-mounted until upstreamed.
       - ./patches/pacgate-adapter-storage.py:/app/adapters/pacgate_deerflow_adapter/storage.py:ro
+      # Pacgate 2026-11-24: deer-flow v2.2.0 backend. matter_memory.py implements the
+      # v2.2.0 MemoryStorage contract (backends.deermem...core.storage.MemoryStorage)
+      # and is selected via memory.backend_config.storage_class in deer-flow-config.yaml.
+      # It is bind-mounted (like the siblings above) so the memory backend can ship
+      # without an image rebuild; the v2.2.0 image is built from this tree anyway.
+      - ./patches/pacgate-adapter-matter-memory.py:/app/adapters/pacgate_deerflow_adapter/matter_memory.py:ro
+      # Pacgate 2026-11-24: memory-extraction prompt fork (same file and rationale
+      # as compose.prod.yaml; memory prompts are directory-mounted because the
+      # loader reads all four templates from prompts_dir).
+      - ./memory-prompts:/app/prompts/memory:ro
       # Pacgate 2026-10-30: seeded legal skills (see compose.prod.yaml for the
       # rationale). Read-only; the agent writes its own skills to custom/ via the
       # scanned `skill_manage` path, never by editing a seed.
       - ./deer-flow-skills:/app/backend/.deer-flow/skills/public:ro
-      # Pacgate 2026-10-30: MCP tool ARGUMENTS were never path-translated
-      # (see compose.prod.yaml for the measured failure and the two-layer cause).
-      # Kept in lockstep with compose.prod.yaml - A5 of
-      # test-workflow-compose-wiring.ps1 fails on patch-mount drift, and
-      # install.ps1 uses this file, so a bundle-only mount would leave the
-      # deployment path unfixed.
-      - ./patches/deer-flow-mcp-args.py:/app/backend/packages/harness/deerflow/mcp/tools.py:ro
+      # Pacgate 2026-11-24: tool-argument virtual-path rewrite as an MCP
+      # interceptor (see compose.prod.yaml). Mounted explicitly so the loaded
+      # file is the one in this repo; parity is gated by
+      # scripts/test-adapter-mount-parity.ps1.
+      - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
       # Persist deer-flow's own SQLite state (threads/runs/admin account) across
       # container recreation. Without this, every `docker compose up -d` resets
       # the deer-flow admin account and chat history (first-boot each time).
@@ -376,7 +367,7 @@ services:
     restart: unless-stopped
 
   deer-flow-frontend:
-    image: ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.2.35
+    image: ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9
     healthcheck:
       # NO bash in this image (only sh), so /dev/tcp is unavailable. It does have
       # node v22, so the probe uses fetch. Verified: exits 0 against :3000 and 1
@@ -413,7 +404,7 @@ services:
     restart: unless-stopped
 
   pacgate-mcp:
-    image: ghcr.io/jzkk720/pacgate-mcp:0.2.35
+    image: ghcr.io/jzkk720/pacgate-mcp:0.3.9
     healthcheck:
       # A real MCP `initialize` handshake, not a TCP connect. The image has no
       # curl; it does have python3, so the probe speaks the protocol and
@@ -432,6 +423,7 @@ services:
       PACGATE_API_URL: http://pacgate-api:8080
       PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
       PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
+      PACGATE_MCP_ACTOR_TOKENS: ${PACGATE_MCP_ACTOR_TOKENS:-}
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
       PACGATE_MCP_PORT: "8000"
       PACGATE_MCP_TIMEOUT: "700"
@@ -490,7 +482,7 @@ services:
     # Models are pre-staged, never downloaded at runtime: HF_HUB_OFFLINE=1 plus a
     # mounted model directory. A client machine must not reach huggingface.co.
     profiles: ["laya"]
-    image: ${LAYA_IMAGE:-ghcr.io/jzkk720/laya-serve:0.2.35}
+    image: ${LAYA_IMAGE:-ghcr.io/jzkk720/laya-serve:0.3.9}
     healthcheck:
       # /health is documented by laya. start_period is long because with
       # LAYA_PRELOAD=1 the first boot loads a 1.2 GB checkpoint into memory, and a
@@ -538,7 +530,7 @@ services:
     restart: unless-stopped
 
   ocr-service:
-    image: ghcr.io/jzkk720/ocr-service:0.2.35
+    image: ghcr.io/jzkk720/ocr-service:0.3.9
     healthcheck:
       # /health verified 200. python3, not curl - the image has no curl.
       # start_period is long on purpose: this service downloads its model on
@@ -559,11 +551,21 @@ services:
     restart: unless-stopped
 
   openviking:
-    image: ghcr.io/volcengine/openviking@sha256:46f9e34cd37238c28cbd9535033773d179006bdf7f3e528dd1c46567abce7701
+    image: ghcr.io/jzkk720/openviking-postgres:0.3.9
     container_name: openviking
     ports:
       - "1933:1933"
     volumes:
+    # OpenViking 0.5.x memory extraction defaults to the `python` output protocol
+    # (the internal memory-SDK DSL). Measured 2026-11-25 on this stack: with the
+    # local nemotron-3.5-bolt extractor that protocol produces EMPTY operations -
+    # the session commits in ~2.5s, reports memory_extraction.skipped=0, and writes
+    # `memories_extracted: {}` with completion_tokens=5. Nothing errors, so the
+    # agent simply stops building long-term memory while recall keeps answering
+    # from the older store. Switching to the documented legacy `json` protocol
+    # yields 11,443 completion tokens and 2 memories for the same input (279s on
+    # a cold extractor, which is why the extraction budget must cover minutes).
+    # Configured via ov.conf.template -> OPENVIKING_CONF_CONTENT -> this service.
       - ./openviking:/app/.openviking
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}

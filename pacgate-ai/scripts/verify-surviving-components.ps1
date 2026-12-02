@@ -12,6 +12,18 @@ param()
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
+# The merge SHAs below are recorded against the REPOSITORY ROOT, but this script
+# runs from the `pacgate-ai/` subtree. `git ls-tree <sha> -- deploy/...` resolves
+# the pathspec against the CURRENT DIRECTORY prefix, so from here it silently
+# matches nothing and every "survives the merge" check reports MISS on files that
+# are present. Measured 2026-12-02: three false failures on compose.prod.yaml,
+# install.ps1 and nginx/default.conf, all of which exist at the tip.
+#
+# `-C $gitTop --full-tree` makes the pathspec root-relative again, which is what
+# the recorded SHAs mean. Keep both flags: -C alone still applies the prefix.
+$gitTop = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1)
+if ($gitTop) { $gitTop = $gitTop.Trim() } else { $gitTop = (Get-Location).Path }
+
 $fail = 0
 function Check {
     param([string]$Label, [scriptblock]$Test, [string]$Note = '')
@@ -72,7 +84,14 @@ Check 'openviking pinned in compose' { (Select-String -Path 'deploy/client-bundl
 Check 'openviking data mount' { (Select-String -Path 'deploy/client-bundle/compose.prod.yaml' -Pattern '\./openviking' -Quiet) }
 Check 'OPENVIKING_CONF_CONTENT rendered' { (Select-String -Path 'deploy/client-bundle/install.ps1' -Pattern 'OPENVIKING_CONF_CONTENT' -Quiet) }
 Check 'openviking config template' { Test-Path 'deploy/client-bundle/openviking' }
-Check 'OPENVIKING_API_KEY wired to sandbox' { (Select-String -Path 'deploy/qm-pacgate/qm.config.jsonc' -Pattern 'OPENVIKING_API_KEY' -Quiet) }
+# Either surface counts. Before 0.1.18 the key lived in qm.config.jsonc's sandbox.secretEnv;
+# that block was retired and the sandbox tool env moved to compose's FLY_RESIDENT_ENV_*
+# variables. Checking only the config reports the wiring as MISSING when it merely moved -
+# which is exactly what it did the moment the qm pin moved to 0.1.18.
+Check 'OPENVIKING_API_KEY wired to sandbox' {
+    (Select-String -Path 'deploy/qm-pacgate/qm.config.jsonc' -Pattern 'OPENVIKING_API_KEY' -Quiet) -or
+    (Select-String -Path 'deploy/qm-pacgate/compose.qm.yaml' -Pattern 'OPENVIKING_API_KEY' -Quiet)
+}
 
 Write-Output ''
 Write-Host '=== 4. Documentation pipeline ===' -ForegroundColor Cyan
@@ -115,22 +134,8 @@ $deleted = @(git diff --diff-filter=D --name-only $mergeBase $mergeTip 2>&1 | Wh
 Check 'merge deleted no files' { $deleted.Count -eq 0 } ("       {0} deletions" -f $deleted.Count)
 
 # The client-facing pins and installer are the customisations most at risk.
-#
-# `git ls-tree <tree> -- <path>` resolves <path> RELATIVE TO THE CURRENT DIRECTORY,
-# and this script runs from the repo root's `pacgate-ai/` subtree. The merge SHAs
-# above are upstream commits whose root IS that subtree, so a lookup from here is
-# double-prefixed and returns 0 - a false "did not survive the merge". Run git from
-# the toplevel with --full-tree so the paths mean what they say.
-$gitTop = (& git rev-parse --show-toplevel 2>$null)
 foreach ($f in @('deploy/client-bundle/compose.prod.yaml', 'deploy/client-bundle/install.ps1', 'deploy/client-bundle/nginx/default.conf')) {
-    Check "$f survives the merge" {
-        $n = if ($gitTop) {
-            (& git -C $gitTop ls-tree -r --full-tree --name-only $mergeTip -- $f 2>&1 | Measure-Object).Count
-        } else {
-            (& git ls-tree -r --name-only $mergeTip -- $f 2>&1 | Measure-Object).Count
-        }
-        $n -gt 0
-    }
+    Check "$f survives the merge" { (& git -C $gitTop ls-tree -r --full-tree --name-only $mergeTip -- $f 2>&1 | Measure-Object).Count -gt 0 }
 }
 
 # Did the merge REVERT the namespace pins? INVERTED 2026-09-21: these two checks
@@ -156,3 +161,5 @@ if ($fail -eq 0) {
 }
 Write-Host ("{0} CHECK(S) FAILED" -f $fail) -ForegroundColor Red
 exit 1
+
+

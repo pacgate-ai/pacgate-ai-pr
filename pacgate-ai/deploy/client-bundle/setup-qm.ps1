@@ -537,26 +537,42 @@ try {
     # string into DATABASE_URL and qm fails to reach its own database.
     $pgPassword = New-SecretHex
 
-    # OpenViking credentials. Required because qm's sandbox declares them in
-    # secretEnv and compose has no default. The ROOT key matters specifically:
-    # compose notes that "/mcp authenticates with the ROOT key; the app key returns
-    # 401 there", so providing only the app key leaves the ov-* sandbox tools
-    # broken. Both are read from the main bundle's .env, which install.ps1 already
-    # generated - the qm stack talks to the SAME OpenViking instance over the host
-    # port, so the keys must match.
+    # OpenViking credentials. Required because qm sandbox declares them in
+    # secretEnv and compose has no default. Read from the main bundle .env.
+    #
+    # 2026-11-25 (OpenViking 0.5.x): the key the sandbox presents to /mcp is the
+    # ACCOUNT-SCOPED SERVICE key, not the root key. The previous note said /mcp
+    # authenticated with the ROOT key and the app key returned 401 - true on 0.4.16,
+    # and INVERTED on 0.5.x, where the root key returns
+    #   -32001 "ROOT API keys cannot access tenant-scoped data APIs"
+    # while the service key works. Passing the root key breaks every ov-* sandbox
+    # tool on upgrade - measured live 2026-11-25 as lane E7 -> 403.
     $mainEnv = Join-Path $PSScriptRoot '.env'
-    $ovRoot = ''; $ovApi = ''; $fcKey = ''
+    $ovRoot = ''; $ovApi = ''; $fcKey = ''; $ovService = ''
     if (Test-Path $mainEnv) {
         foreach ($line in (Get-Content -LiteralPath $mainEnv)) {
-            if ($line -match '^\s*OPENVIKING_ROOT_API_KEY\s*=\s*(.+)$') { $ovRoot = $Matches[1].Trim() }
+            if ($line -match '^\s*OPENVIKING_SERVICE_KEY\s*=\s*(.+)$') { $ovService = $Matches[1].Trim() }
+            elseif ($line -match '^\s*OPENVIKING_ROOT_API_KEY\s*=\s*(.+)$') { $ovRoot = $Matches[1].Trim() }
             elseif ($line -match '^\s*OPENVIKING_API_KEY\s*=\s*(.+)$') { $ovApi = $Matches[1].Trim() }
             elseif ($line -match '^\s*FIRECRAWL_API_KEY\s*=\s*(.+)$') { $fcKey = $Matches[1].Trim() }
         }
     }
+    # The sandbox presents OPENVIKING_API_KEY. Point it at the service key when
+    # one exists; leave the operator value alone when it does not (0.4.16).
+    if ($ovService) { $ovApi = $ovService }
     if (-not $ovRoot) {
         Write-Host "[WARN] OPENVIKING_ROOT_API_KEY not found in $mainEnv" -ForegroundColor Yellow
         Write-Host "  The qm sandbox ov-* tools will return 401 until it is set." -ForegroundColor Yellow
         Write-Host "  Run install.ps1 first, or add the key to $mainEnv and re-run." -ForegroundColor Yellow
+    }
+    if (-not $ovService) {
+        # Distinct from the warning above and worth its own message: the ROOT key
+        # is NOT a substitute. OpenViking 0.5.x answers it with 403 on every data
+        # API, so a deployment carrying only the root key looks configured and
+        # still fails every ov-* call from a sandbox.
+        Write-Host "[WARN] OPENVIKING_SERVICE_KEY not found in $mainEnv" -ForegroundColor Yellow
+        Write-Host "  The qm sandbox ov-* tools need the SERVICE key; the ROOT key is refused" -ForegroundColor Yellow
+        Write-Host "  with 403 by OpenViking 0.5.x. Re-run install.ps1 to mint it." -ForegroundColor Yellow
     }
 
     # Nine further variables that compose.qm.yaml requires as BARE `${VAR}` (no
@@ -694,6 +710,7 @@ OPENVIKING_ACCOUNT=$ovAccount
 OPENVIKING_USER=$ovUser
 POSTGRES_PASSWORD=$pgPassword
 OPENVIKING_ROOT_API_KEY=$ovRoot
+OPENVIKING_SERVICE_KEY=$ovService
 OPENVIKING_API_KEY=$ovApi
 FIRECRAWL_API_KEY=$fcKey
 PUBLIC_API_URL=http://${qmHostForEnv}:${qmCorePort}
@@ -771,25 +788,36 @@ QM_PUBLIC_URL=$qmPublicUrl
 
     # 8a-2. The LOCAL sandbox backend's exec-daemon wrapper image
     # (plan 025, live E2E 2026-10-05). SANDBOX_BACKEND=local reads
-    # LOCAL_SANDBOX_IMAGE=qm-pacgate-sandbox-local:latest: the published
-    # pacgate-sandboxes image only carries the TOOLING (its CMD is an idle
-    # sleep loop) while the local backend requires an exec daemon (microvm-
-    # agent on :8080). Nothing else builds this image, so a fresh AIPC would
-    # fail preflight with "image not found" at the first sandbox call. Build it
-    # from the tracked wrapper (deploy/qm-pacgate/sandbox-local/). The build is
-    # idempotent; a re-run reuses cached layers.
-    if (Test-Path 'sandbox-local\Dockerfile') {
-        Write-Host "`nBuilding the sandbox exec-daemon wrapper (qm-pacgate-sandbox-local:latest)..." -ForegroundColor Cyan
+    # LOCAL_SANDBOX_IMAGE: the published pacgate-sandboxes image only carries the
+    # TOOLING (its CMD is an idle sleep loop) while the local backend requires an
+    # exec daemon (microvm-agent on :8080).
+    #
+    # PULL FIRST, BUILD AS FALLBACK. This image used to exist only as a
+    # machine-local tag, which is why the sandbox lane was the one thing a fresh
+    # AIPC could not get from the registry. `build-ghcr.yml` now publishes it, so
+    # the installer pulls the release tag and only compiles when the pull fails
+    # (air-gapped machine, or a release that did not publish it).
+    $sandboxImage = if ($env:LOCAL_SANDBOX_IMAGE) { $env:LOCAL_SANDBOX_IMAGE } else { 'ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4' }
+    Write-Host "`nResolving the sandbox exec-daemon wrapper ($sandboxImage)..." -ForegroundColor Cyan
+    # Wrapped in the helper: a bare `2>$null` on a native command still raises
+    # NativeCommandError under PS 5.1 when $ErrorActionPreference is 'Stop'. The
+    # exit code is the signal here, not the stream.
+    Invoke-WithNativeStderr { docker pull $sandboxImage 2>$null | Out-Null }
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK] Wrapper image pulled from GHCR" -ForegroundColor Green
+    }
+    elseif (Test-Path 'sandbox-local\Dockerfile') {
+        Write-Host "[WARN] Pull failed - building the wrapper locally from sandbox-local\." -ForegroundColor Yellow
         docker buildx build --platform linux/amd64 --provenance=false --load `
-            -t qm-pacgate-sandbox-local:latest sandbox-local
+            -t $sandboxImage sandbox-local
         if ($LASTEXITCODE -ne 0) {
             Write-Host "ERROR: sandbox-local wrapper build failed - the SANDBOX_BACKEND=local lane will not boot." -ForegroundColor Red
             exit 1
         }
-        Write-Host "[OK] Wrapper image built" -ForegroundColor Green
+        Write-Host "[OK] Wrapper image built locally" -ForegroundColor Green
     }
     else {
-        Write-Host "[WARN] sandbox-local\Dockerfile not staged - cannot build the exec-daemon wrapper." -ForegroundColor Yellow
+        Write-Host "[WARN] Wrapper image unavailable (pull failed, no sandbox-local\Dockerfile staged)." -ForegroundColor Yellow
         Write-Host "       The sandbox lane will fail preflight until this image exists." -ForegroundColor Yellow
     }
 

@@ -48,8 +48,24 @@ if (Test-Path $fixture) { Remove-Item $fixture -Force }
 # The pinned '0.2.2' is not present on a 0.2.32 box, so the fixture step failed
 # with "Unable to find image ... locally" and the gate aborted before asserting
 # anything. Reading the live image keeps the gate honest across releases.
+#
+# The fallback must not be a literal either: a hardcoded tag goes stale on the
+# next release and test-stale-literal-guard.ps1 fails the suite for it. Measured
+# 2026-12-02: this line still said 0.2.32 on a 0.3.9 box. Derive it from the
+# compose pin, which is the single source of truth for the release.
 $ocrImage = (docker inspect ocr-service --format '{{.Config.Image}}' 2>$null)
-if (-not $ocrImage) { $ocrImage = 'ghcr.io/jzkk720/ocr-service:0.2.32' }
+if (-not $ocrImage) {
+    $compose = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/compose.bundle.yaml'
+    if (Test-Path -LiteralPath $compose) {
+        $m = [regex]::Match((Get-Content -LiteralPath $compose -Raw), '(?m)^\s*image:\s*(?<img>ghcr\.io/[^\s:]+/ocr-service:[^\s]+)')
+        if ($m.Success) { $ocrImage = $m.Groups['img'].Value.Trim() }
+    }
+}
+if (-not $ocrImage) {
+    Check 'the ocr-service image can be resolved' $false 'neither the running container nor compose.bundle.yaml named an ocr-service image'
+    Write-Host 'RESULT: FAILED - cannot build the fixture without the ocr-service image' -ForegroundColor Red
+    exit 1
+}
 docker run --rm -v "${env:TEMP}:/fix" --entrypoint python3 $ocrImage -c "from PIL import Image, ImageDraw, ImageFont
 img = Image.new('RGB',(900,300),'white')
 d = ImageDraw.Draw(img)
