@@ -25,8 +25,13 @@ This is the single most important structural fact, and it is easy to assume wron
 
 | Stack | Compose file | Network |
 | --- | --- | --- |
-| Main (pacgate-api, deer-flow, nginx, openviking, db) | `deploy/client-bundle/compose.prod.yaml` | `client-bundle_default` |
-| qm (core, web-ui, portal, auth, admin, mailpit, pg) | `deploy/qm-pacgate/compose.qm.yaml` | `qm-pacgate`, declared `external: true` (`compose.qm.yaml:215-218`) |
+| Main (pacgate-api, deer-flow, nginx, openviking, db, ocr) | `deploy/client-bundle/compose.prod.yaml` | `client-bundle_default` |
+| qm (core, pg) | `deploy/qm-pacgate/compose.qm.yaml` | `qm-pacgate`, declared `external: true` |
+
+> **Corrected 2026-11-29.** This table used to list the qm 0.1.4 topology
+> (web-ui, portal, auth, admin, mailpit). Upstream 0.1.18 collapsed six services
+> into `core`; the sandbox is not a compose service and never was — see §3.
+> `core` is now the single front door on 8182.
 
 There are **zero** references to `client-bundle` in `compose.qm.yaml`. qm reaches
 the main stack only through **published host ports** via
@@ -48,8 +53,83 @@ records this as the `7528e49` fix).
 
 ## 3. The sandbox — what qm agents can actually do
 
-`sandbox/Dockerfile` builds on `ghcr.io/yc-software/qm/sandbox-base@sha256:52cb44a6…`
-(an **upstream** image, pinned by digest) and adds two tools plus three skills.
+The sandbox is **not a compose service**. `compose.qm.yaml` declares only `core`
+and `pg`; a sandbox is created lazily per turn by
+`orchestrator/sandboxes.ts → sandbox.provision()` and named
+`qm-sbx-sandbox-<uuid>`. It never appears in `docker ps` for the `qm-pacgate`
+project, which is the expected state and not a missing service.
+
+### How to see one, and why `docker ps` keeps looking empty
+
+A sandbox carries **no `com.docker.compose.project` label** — verified on a live
+container 2026-11-29:
+
+```
+$ docker ps -a --filter "name=qm-sbx-label-demo" --format '{{.Names}} project=[{{.Label "com.docker.compose.project"}}]'
+qm-sbx-label-demo-2ad4c2 project=[]
+```
+
+Its labels are `qm.sandbox=1`, `qm.scope=<scope>`, `qm.org=<org>`, `agent_env=dev`.
+So both of the obvious ways to look are wrong:
+
+| command | result | why |
+| --- | --- | --- |
+| `docker compose -f compose.qm.yaml ps` | 2 containers | compose only knows what the file declares |
+| `docker ps --filter name=qm-pacgate-` | 2 containers | the sandbox is named `qm-sbx-*`, not `qm-pacgate-*` |
+| `docker ps -a --filter label=qm.sandbox=1` | **the sandboxes** | the label is the only membership test |
+
+There is also normally **nothing to see**: a sandbox exists only after a turn that
+uses an exec tool, and upstream *parks* it (`stop -t 2`, not `rm`) unless
+`teardown` is called with `destroy`. A stack where no qm agent has yet run a tool
+correctly reports zero sandboxes.
+
+### Seeing them inside the stack
+
+`sandbox-view` (profile `view`) prints the live sandbox list so the stack itself
+answers the question:
+
+```
+cd deploy/client-bundle/qm-pacgate
+docker compose -f compose.qm.yaml --profile view up -d sandbox-view
+docker logs -f qm-sandbox-view
+```
+
+It is **profile-gated**, so a default `up` does not add it, and it is named
+`qm-sandbox-view` — deliberately *outside* the `qm-pacgate-` prefix, because
+`install.ps1` counts that prefix to decide whether qm is up and a viewer inside it
+would inflate the count.
+
+### Why the sandbox itself is not a compose service
+
+This is the design decision, not an omission. A compose service joins the project's
+default network (`qm-pacgate`), which pg is on; compose cannot attach a service to a
+network created later at runtime. Measured on a live sandbox 2026-11-29:
+
+```
+sandbox -> qm-pacgate-pg    : gaierror  (cannot even resolve it)
+sandbox -> qm-pacgate-core  : reachable  (core joined the sandbox network)
+```
+
+That isolation is what lets core hand untrusted sandbox code a docker socket and
+machine credentials. Core enforces it with `net.ipv4.ip_forward=0`, because joining
+two networks would otherwise make it a router between them. Making the sandbox a
+stack member would dissolve the boundary the whole design rests on.
+
+Core **joins** the sandbox's private network (`network connect`), so the two must
+not be able to route between themselves. That is why `compose.qm.yaml` sets
+`sysctls: net.ipv4.ip_forward: 0` on `core` — with forwarding on, core would be a
+router from the sandbox to `qm-pacgate`. The sysctl is a Docker safe-list entry
+and is accepted unprivileged.
+
+`sandbox-local/Dockerfile` builds on the platform's stock sandbox-base image and
+adds two tools plus the skills under `sandbox/skills/`. The image tag is
+`LOCAL_SANDBOX_IMAGE`, and it is now **published by CI** as
+`ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>` — the same workflow that
+publishes the bundle images. `setup-qm.ps1` pulls it and only builds locally when
+the pull fails (air-gapped machine, or a release that did not publish it).
+
+The wrapper used to exist only as a machine-local tag, which made it the one part
+of the stack a fresh AIPC could not pull.
 
 | Tool | Binary | Purpose |
 | --- | --- | --- |
@@ -62,26 +142,32 @@ records this as the `7528e49` fix).
 | `pacgate-workflow-reference` | |
 | `firecrawl-web` | |
 
-The sandbox image itself is pinned **by digest** in two places —
-`qm.config.jsonc:73` and `compose.qm.yaml:57`, both
-`localhost:5000/pacgate-sandboxes@sha256:207a779d…`. `localhost:5000` is a
-**machine-local registry**: this image cannot be pulled, only rebuilt with
-`npm exec qm -- sandbox build`. `scripts/qm-sandbox-fingerprint.ps1` detects when
-`sandbox/` has changed but the digest has not, which is otherwise silent.
+The sandbox image is machine-local and rebuilt with
+`npm run sandbox:local:build` (`scripts/qm-sandbox-fingerprint.ps1` detects when
+`sandbox/` has changed but the image has not, which is otherwise silent).
 
-`secretEnv` (`qm.config.jsonc:78`) requires seven values reachable by the sandbox:
-`PACGATE_API_EMAIL`, `PACGATE_API_PASSWORD`, `OPENVIKING_ROOT_API_KEY`,
-`OPENVIKING_API_KEY`, `OPENVIKING_ACCOUNT`, `OPENVIKING_USER`,
-`FIRECRAWL_API_KEY`.
+**How sandbox credentials are supplied is the subtle part, and it was broken.**
 
-## 4. `patch/pi-models.ts` — why a patch file exists for a dependency
+`qm.config.jsonc` carries only `"secretEnv": { "core": { "ADMIN_GRANTS": ... } }`.
+It no longer carries the seven sandbox values, because the `sandbox` block that
+held them was retired in 0.1.18. Upstream 0.1.18 does **not** read
+`FLY_RESIDENT_ENV_*` from `compose.qm.yaml` — that convention was invented by the
+local-sandbox patch, which 0.1.18 made unnecessary and which was deleted. The
+`docker run` that creates a sandbox passes no `-e` flags at all, and the sandbox
+image bakes no `PACGATE_*`/`OPENVIKING_*` env. So every `pacgate-qm` call inside a
+sandbox fails with `PACGATE_API_URL is required`.
 
-Mounted over `/app/src/model/pi-models.ts` (`compose.qm.yaml:79-81`). The comment
-says it overrides the pi model registry so the configured Ollama model
-(`glm-5.3-flash:cloud`) points at `MODEL_BASE_URL` instead of the hardcoded
-`api.openai.com` catalog entry — durable across container recreation. Without it,
-the pi harness would try to bill OpenAI for a model that only exists in local
-Ollama.
+For the OpenViking half specifically, the key must be the **SERVICE** key.
+OpenViking 0.5.x answers the ROOT key with HTTP 403 on data APIs:
+
+```
+"ROOT API keys cannot access tenant-scoped data APIs in api_key mode.
+ Use a user/admin API key for data access..."
+```
+
+Measured 2026-11-29 from both `qm-pacgate-core` and a sandbox container:
+ROOT -> 403, `OPENVIKING_SERVICE_KEY` -> 200. deer-flow already sends the service
+key, so the recall lane worked there and hid the sandbox failure.
 
 ## 5. The deer-flow ↔ QM ↔ OpenViking loop
 

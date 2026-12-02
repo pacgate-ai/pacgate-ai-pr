@@ -2,7 +2,18 @@
   "server": {
     "host": "0.0.0.0",
     "port": 1933,
-    "root_api_key": "${OPENVIKING_ROOT_API_KEY}"
+    "root_api_key": "${OPENVIKING_ROOT_API_KEY}",
+    "account_store": {
+      "provider": "postgres",
+      "params": {
+        "user": "pacgate",
+        "password": "${POSTGRES_PASSWORD}",
+        "database": "pacgate",
+        "host": "pacgate-db",
+        "port": 5432,
+        "sslmode": "disable"
+      }
+    }
   },
   "storage": {
     "workspace": "/app/.openviking/workspace"
@@ -22,5 +33,8 @@
     "api_key": "ollama",
     "max_tokens": 8192,
     "temperature": 0.1
+  },
+  "memory": {
+    "extraction_output_format": "json"
   }
 }

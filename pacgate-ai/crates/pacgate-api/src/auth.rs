@@ -1,10 +1,9 @@
 //! Auth API routes — login, register, and current user info.
 
 use axum::{
-    extract::{Extension, State},
+    extract::State,
     Json,
 };
-use pacgate_auth::Claims;
 use pacgate_core::TenantId;
 use serde::{Deserialize, Serialize};
 
@@ -48,18 +47,6 @@ fn resolve_assignable_role(requested: Option<&str>) -> Result<&'static str, ApiE
                 ASSIGNABLE_ROLES.join(", ")
             ))
         })
-}
-
-/// Tenant from the VERIFIED token, never from a request body.
-///
-/// Matches `claims_to_tenant_id` in chat.rs / workflows.rs; kept local rather
-/// than shared because those are private to their modules and a fourth copy is
-/// cheaper than widening one of them into a public util for this.
-fn claims_to_tenant_id(claims: &Claims) -> Result<TenantId, ApiError> {
-    claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,7 +221,7 @@ pub async fn login(
 /// publishes nginx on 0.0.0.0:8089 and the user manual tells attorneys to browse to
 /// the machine's LAN IP, so "reachable" meant "anyone on the client's network",
 /// against client-identifying matter data. Found 2026-10-01; see
-/// deploy/DEFECT-pacgate-api-open-registration.md.
+/// deploy/defects/DEFECT-pacgate-api-open-registration.md.
 ///
 /// WHY FIRST-USER-ONLY RATHER THAN A CONFIG FLAG. The install path genuinely needs
 /// this route: `install.ps1` step 6a creates the first admin with it, and without
@@ -383,10 +370,10 @@ pub async fn register(
 /// deployment already issued.
 pub async fn create_user(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::HumanPrincipal,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<CreateUserResponse>, ApiError> {
-    if claims.system_role != PLATFORM_ADMIN_ROLE {
+    if principal.claims().system_role != PLATFORM_ADMIN_ROLE {
         return Err(ApiError::forbidden(
             "Creating accounts requires the admin role.",
         ));
@@ -400,7 +387,7 @@ pub async fn create_user(
     let role = resolve_assignable_role(req.role.as_deref())?;
 
     // Tenant comes from the verified token, never from the body.
-    let tenant_id = claims_to_tenant_id(&claims)?;
+    let tenant_id: TenantId = principal.claims().tenant_id.parse().map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
 
     let user_id = state
         .auth
@@ -435,8 +422,8 @@ pub async fn create_user(
         })?;
 
     tracing::info!(
-        actor = %claims.sub,
-        tenant = %claims.tenant_id,
+        actor = %principal.claims().sub,
+        tenant = %principal.claims().tenant_id,
         created = %req.email,
         role,
         "admin created an account"
@@ -450,13 +437,147 @@ pub async fn create_user(
 }
 
 /// GET /api/auth/me — get current user info from JWT
-pub async fn me(Extension(claims): Extension<Claims>) -> Result<Json<MeResponse>, ApiError> {
+pub async fn me(principal: crate::principal::HumanPrincipal) -> Result<Json<MeResponse>, ApiError> {
     Ok(Json(MeResponse {
-        user_id: claims.sub,
-        tenant_id: claims.tenant_id,
-        role: claims.role,
-        system_role: claims.system_role,
-        soul_id: claims.soul_id,
+        user_id: principal.claims().sub.clone(),
+        tenant_id: principal.claims().tenant_id.clone(),
+        role: principal.claims().role.clone(),
+        system_role: principal.claims().system_role.clone(),
+        soul_id: principal.claims().soul_id.clone(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateServiceTokenRequest {
+    /// Who the work is attributed to. Audit only - it grants nothing.
+    pub subject: String,
+    /// The provisioned Pacgate user account represented by this worker.
+    pub user_id: String,
+    /// Matters the token may touch. An explicit allow-list; an empty list is a
+    /// caller bug and is refused rather than issued.
+    pub matter_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateServiceTokenResponse {
+    pub token: String,
+    pub subject: String,
+    pub matter_ids: Vec<String>,
+    pub tenant_id: String,
+    /// Seconds until expiry, so a caller can schedule reissue instead of
+    /// discovering it as a 401.
+    pub expires_in_seconds: i64,
+}
+
+/// `POST /api/auth/service-tokens` — mint a scoped token for a non-human caller.
+///
+/// WHY THIS ROUTE EXISTS (design note 2026-12-01, section 1)
+///
+/// qm runs a team of workers and needs to act as them. The obvious alternative -
+/// giving each worker a pacgate-api password and having pacgate-mcp log in - puts N
+/// passwords in one env var, grants no scope, and cannot be revoked short of a
+/// password change. Measured starting point: `x-qm-actor` is emitted by qm but
+/// UNSIGNED, and `PACGATE_MCP_ACTOR_CREDENTIALS` is unset, so the MCP tool raises
+/// `ActorUnresolved` instead of falling back to the service account.
+///
+/// ADMIN-ONLY, and the tenant comes from the verified token rather than the body, so
+/// an admin cannot mint a token into another tenant.
+///
+/// Each requested matter is checked against a real document in this tenant. A token
+/// naming a matter that does not exist is a typo that would fail at the first
+/// request with a confusing 404, or - worse - become valid later when that id is
+/// reused.
+pub async fn create_service_token(
+    State(state): State<AppState>,
+    principal: crate::principal::HumanPrincipal,
+    Json(req): Json<CreateServiceTokenRequest>,
+) -> Result<Json<CreateServiceTokenResponse>, ApiError> {
+    if principal.claims().system_role != PLATFORM_ADMIN_ROLE {
+        return Err(ApiError::forbidden(
+            "Minting a service token requires the admin role.",
+        ));
+    }
+
+    if req.subject.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "subject is required: without it the audit row cannot name who acted.",
+        ));
+    }
+    let user_id = pacgate_core::UserId(
+        uuid::Uuid::parse_str(req.user_id.trim())
+            .map_err(|e| ApiError::bad_request(format!("invalid user_id: {e}")))?,
+    );
+    if req.matter_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "at least one matter_id is required; a token that authorises nothing is a caller bug.",
+        ));
+    }
+
+    let tenant_id: TenantId = principal.claims().tenant_id.parse().map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
+
+    // The id must name a real account in THIS tenant, or the audit row and every
+    // document it owns point at a user that does not exist. Resolved rather than
+    // trusted, and tenant-scoped so an admin cannot mint against a foreign user.
+    let known_user: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE id = $1::uuid AND tenant_id::text = $2",
+    )
+    .bind(user_id.as_str())
+    .bind(tenant_id.as_str())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("user lookup failed: {e}")))?;
+
+    if known_user.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "user {} does not exist in this tenant",
+            user_id.as_str()
+        )));
+    }
+
+    for matter_id in &req.matter_ids {
+        // `tenant_id::text = $2`: both sides are UUID columns, and comparing a uuid
+        // to a TEXT bind fails with
+        //   operator does not exist: uuid = text
+        // Measured on 0.3.3 before this cast - the route returned 500 for every
+        // mint, which meant it never worked once in production.
+        let exists: Option<(uuid::Uuid,)> = sqlx::query_as(
+            "SELECT id FROM matters WHERE id = $1::uuid AND tenant_id::text = $2",
+        )
+        .bind(matter_id)
+        .bind(tenant_id.as_str())
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(format!("matter lookup failed: {e}")))?;
+
+        if exists.is_none() {
+            return Err(ApiError::bad_request(format!(
+                "matter {matter_id} does not exist in this tenant"
+            )));
+        }
+    }
+
+    let token = state
+        .auth
+        .create_service_token(
+            req.subject.trim(),
+            &tenant_id,
+            &user_id,
+            &req.matter_ids,
+        )
+        .map_err(|e| ApiError::internal(format!("could not mint a service token: {e}")))?;
+
+    tracing::info!(
+        subject = %req.subject,
+        matters = req.matter_ids.len(),
+        "admin minted a scoped service token"
+    );
+
+    Ok(Json(CreateServiceTokenResponse {
+        token,
+        subject: req.subject.trim().to_string(),
+        matter_ids: req.matter_ids,
+        tenant_id: tenant_id.as_str(),
+        expires_in_seconds: pacgate_auth::SERVICE_TOKEN_TTL_HOURS * 3600,
     }))
 }
 
@@ -661,5 +782,58 @@ mod tests {
                 "{attempt:?} must not be accepted as a role"
             );
         }
+    }
+
+    // ── the service-token handler's SQL ──────────────────────────────────────
+    //
+    // MEASURED on 0.3.3, live: every mint returned
+    //     500  matter lookup failed: operator does not exist: uuid = text
+    // because `matters.tenant_id` is a UUID column and the bind is a TEXT. The route
+    // therefore never worked once in production, and no unit test could see it - the
+    // handler's structure and authorization were correct; the query was not.
+
+    /// The handler body, so the assertion reads the SQL that actually runs.
+    fn create_service_token_source() -> &'static str {
+        let src = include_str!("auth.rs");
+        let start = src
+            .find("pub async fn create_service_token")
+            .expect("create_service_token must exist");
+        let rest = &src[start..];
+        let end = rest.find("/// GET /api/auth/me").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn the_matter_lookup_casts_the_uuid_column_before_comparing_to_text() {
+        let body = create_service_token_source();
+        assert!(
+            body.contains("tenant_id::text"),
+            "matters.tenant_id is UUID and the bind is TEXT; without the cast the \
+             query fails with `operator does not exist: uuid = text`, which makes \
+             every mint a 500. Body:\n{body}"
+        );
+        assert!(
+            !body.contains("AND tenant_id = $2"),
+            "comparing a uuid column to a TEXT bind is the defect this test exists for"
+        );
+    }
+
+    #[test]
+    fn the_matter_lookup_is_tenant_scoped_and_parameterised() {
+        // An admin must not be able to mint a token into another tenant, and the
+        // matter id must never be interpolated into the SQL.
+        let body = create_service_token_source();
+        assert!(
+            body.contains("tenant_id"),
+            "the lookup must be tenant-scoped or an admin could name a foreign matter"
+        );
+        assert!(
+            body.contains("$1::uuid") && body.contains("$2"),
+            "both the matter id and the tenant must be bind parameters"
+        );
+        assert!(
+            !body.contains("format!(\"SELECT id FROM matters"),
+            "the matter id must not be interpolated into the query"
+        );
     }
 }

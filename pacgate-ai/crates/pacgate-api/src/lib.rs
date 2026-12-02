@@ -1,6 +1,7 @@
 //! pacgate-api — Axum HTTP server with SSE streaming, REST endpoints, and middleware.
 
 mod auth;
+mod agui;
 mod chat;
 mod documents;
 mod egress;
@@ -8,6 +9,7 @@ mod error;
 mod extract;
 mod matters;
 mod memory_scope;
+mod principal;
 mod sanitize;
 mod search;
 mod state;
@@ -50,6 +52,7 @@ pub fn build_router(state: AppState) -> Router {
         // Chat / agent
         .route("/api/chat", post(chat::chat_handler))
         .route("/api/chat/stream", post(chat::chat_stream_handler))
+        .route("/api/agui/run", post(agui::run))
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
@@ -60,6 +63,41 @@ pub fn build_router(state: AppState) -> Router {
             get(documents::download_document),
         )
         .route("/api/documents/:id/edit", put(documents::edit_document))
+        // Render a redline between two documents as a tracked-change .docx.
+        //
+        // Added 2026-11-30 so the review loop can CLOSE. `redline_compare` in
+        // pacgate-mcp produces text, because pacgate-api never releases the
+        // original package of a sanitized document - the egress gate refuses it by
+        // design and no route sets the `never` decision that would. Rather than
+        // weaken that gate, this builds the redline HERE, from the redacted text
+        // both documents are already permitted to expose.
+        //
+        // The result is a plain document carrying `w:ins`/`w:del`, NOT a copy of
+        // the original: whatever is in it was already safe to read. Accepting every
+        // revision yields the revised text; rejecting every revision yields the
+        // base text. Each document is admitted through `egress::assert_readable`
+        // before it is read, so this route cannot become a second exit.
+        .route(
+            "/api/documents/:id/redline/:other_id",
+            get(documents::redline_documents),
+        )
+        // Resolve a redline's tracked changes and return the resulting TEXT.
+        //
+        // Added 2026-11-30 because the render route alone could not close the
+        // review loop: `GET /download` serves the redacted TEXT for a docx-format
+        // document (the 2026-11-03 P0 fix), so `pacgate_redline_accept` received
+        // markdown and Docxodus reported "File contains corrupted data". Resolving
+        // server-side answers the question the caller actually has - "what does it
+        // say if I accept / reject?" - and stays text, so it cannot become a binary
+        // exit.
+        .route(
+            "/api/documents/:id/redline/:other_id/resolve/:mode",
+            post(documents::resolve_redline_documents),
+        )
+        .route(
+            "/api/documents/lineage",
+            post(documents::link_document_lineage),
+        )
         .route(
             "/api/documents/:id/extract",
             post(documents::extract_document_handler),
@@ -152,6 +190,19 @@ pub fn build_router(state: AppState) -> Router {
         // install step. Requires a verified admin JWT: unlike /api/auth/register
         // it sits on the protected router, below the auth middleware.
         .route("/api/auth/users", post(auth::create_user))
+        // Mint a SCOPED, short-lived token for a non-human caller (a qm worker).
+        //
+        // ON THE PROTECTED ROUTER, beside /api/auth/users, and that placement is the
+        // whole security property. Measured the hard way on 0.3.2: registered on the
+        // PUBLIC router instead, this handler received no `Extension<Claims>` and
+        // axum answered `Missing request extension: Extension of type Claims` as a
+        // HTTP 500 - not a 401. A 500 for an unauthenticated request is a defect in
+        // its own right (it leaks that a route exists and skips the middleware that
+        // was supposed to guard it), and every other guarded route returns 401.
+        .route(
+            "/api/auth/service-tokens",
+            post(auth::create_service_token),
+        )
         // Apply auth middleware (verifies JWT, injects Claims)
         // then SOUL resolver (resolves soul_id → SoulPersona, injects into extensions)
         .layer(middleware::from_fn_with_state(
@@ -210,4 +261,103 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(cors),
         )
         .with_state(state)
+}
+
+#[cfg(test)]
+mod router_placement_tests {
+    //! A route on the PUBLIC router never receives `Extension<Claims>`, so any
+    //! handler that asks for it fails at the axum extractor with
+    //! `Missing request extension ... Claims`, which surfaces as **HTTP 500** - not
+    //! 401. Measured on 0.3.2: `/api/auth/service-tokens` was registered on the
+    //! public router and answered 500 for an unauthenticated POST while every other
+    //! guarded route answered 401.
+    //!
+    //! That failure mode is invisible to a compile check and to the unit tests of the
+    //! handler itself, so it is pinned here by reading the assembled router source.
+    //! A source assertion is crude, but it is the only way to catch "the handler is
+    //! correct and the route is in the wrong layer".
+
+    const SRC: &str = include_str!("lib.rs");
+
+    /// The `build_router` function body ONLY.
+    ///
+    /// Scoped to the function on purpose: the first version of these tests counted
+    /// occurrences in the whole file and matched its own string literals, reporting
+    /// 4 registrations of a route that appears once. A gate that counts its own
+    /// text is a gate that measures nothing.
+    fn router_fn() -> &'static str {
+        let start = SRC.find("pub fn build_router").expect("build_router");
+        let rest = &SRC[start..];
+        let end = rest.find("#[cfg(test)]").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// The PROTECTED router's own body: from `let protected = Router::new()` to the
+    /// layer that installs the auth middleware. Everything registered here gets
+    /// `Extension<Claims>`; anything outside it does not.
+    fn protected_router_routes() -> &'static str {
+        let router = router_fn();
+        let start = router.find("let protected = Router::new()").expect("protected router");
+        let rest = &router[start..];
+        let end = rest
+            .find("pacgate_auth::auth_middleware")
+            .expect("auth middleware must be installed on the protected router");
+        &rest[..end]
+    }
+
+    #[test]
+    fn the_service_token_route_is_registered_once_on_the_protected_router() {
+        let router = router_fn();
+        let occurrences = router.matches("\"/api/auth/service-tokens\"").count();
+        assert_eq!(
+            occurrences, 1,
+            "the route must be registered exactly once, found {occurrences}"
+        );
+        assert!(
+            protected_router_routes().contains("/api/auth/service-tokens"),
+            "a Claims-taking handler on the public router answers 500, not 401; \
+             the route belongs beside /api/auth/users on the protected router"
+        );
+    }
+
+    #[test]
+    fn the_document_lineage_route_is_registered_once_on_the_protected_router() {
+        let router = router_fn();
+        assert_eq!(
+            router.matches("\"/api/documents/lineage\"").count(),
+            1,
+            "document lineage must be registered exactly once"
+        );
+        assert!(
+            protected_router_routes().contains("/api/documents/lineage"),
+            "document lineage writes must stay behind auth"
+        );
+    }
+
+    #[test]
+    fn login_and_register_stay_public() {
+        // The counterpart mistake: moving these onto the protected router would make
+        // logging in require being logged in. Asserted so a future sweep that
+        // "protects everything" fails here rather than at the client.
+        let router = router_fn();
+        assert!(router.contains("\"/api/auth/login\""));
+        assert!(router.contains("\"/api/auth/register\""));
+        assert!(
+            !protected_router_routes().contains("/api/auth/login"),
+            "login must stay on the public router, or it needs a token to obtain one"
+        );
+    }
+
+    #[test]
+    fn every_route_taking_claims_is_after_the_middleware() {
+        // Any handler that names `Claims` must live inside the protected body, or the
+        // extractor fails and axum answers 500.
+        let protected = protected_router_routes();
+        for handler in ["auth::me", "auth::create_user", "auth::create_service_token"] {
+            assert!(
+                protected.contains(handler),
+                "{handler} takes Claims and must be routed on the protected layer"
+            );
+        }
+    }
 }

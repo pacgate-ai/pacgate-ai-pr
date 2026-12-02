@@ -3,7 +3,7 @@
 > Clone the repo on each machine, run the same install steps, and both machines become fully operational with deer-flow research and qm collaboration.
 > Targets release 0.1.28 - handbook updated 2026-10-13
 > Chinese version: [AIPC-DEPLOYMENT-HANDBOOK-ZH.md](AIPC-DEPLOYMENT-HANDBOOK-ZH.md)
-> Prerequisites: Docker Desktop, Ollama, Node.js 24+. `install.ps1` pulls the models listed in `ollama-models.txt`. PowerShell 7 (`pwsh`) is optional - the installer runs on the built-in Windows PowerShell 5.1 as well. (Before 2026-10-11 that claim was false, in two ways: PS 5.1 turns *any* native command that writes to stderr into a terminating error when a redirection is attached, and `docker compose up -d` writes progress to stderr on every run, so the installer aborted before bootstrapping the tenant and admin; and the admin-registration call used the PowerShell 7-only `-SkipHttpErrorCheck` parameter, which 5.1 rejects before sending the request. `install.ps1`, `setup-qm.ps1` and `smoke-deer-flow-outputs.ps1` now route every stderr-writing call through `Invoke-WithNativeStderr` and make API calls through `Invoke-ApiRequest`. See `deploy/DEFECT-ps51-native-stderr.md`.)
+> Prerequisites: Docker Desktop, Ollama, Node.js 24+. `install.ps1` pulls the models listed in `ollama-models.txt`. PowerShell 7 (`pwsh`) is optional - the installer runs on the built-in Windows PowerShell 5.1 as well. (Before 2026-10-11 that claim was false, in two ways: PS 5.1 turns *any* native command that writes to stderr into a terminating error when a redirection is attached, and `docker compose up -d` writes progress to stderr on every run, so the installer aborted before bootstrapping the tenant and admin; and the admin-registration call used the PowerShell 7-only `-SkipHttpErrorCheck` parameter, which 5.1 rejects before sending the request. `install.ps1`, `setup-qm.ps1` and `smoke-deer-flow-outputs.ps1` now route every stderr-writing call through `Invoke-WithNativeStderr` and make API calls through `Invoke-ApiRequest`. See `deploy/defects/DEFECT-ps51-native-stderr.md`.)
 
 ## ⚠️ Significant findings (2026-09-02) — read before deploying AIPC #2
 
@@ -116,11 +116,11 @@ The runtime is published on GHCR and needs no rebuild on the AIPC.
 
 | Image | Status |
 |---|---|
-| `ghcr.io/jzkk720/pacgate-api:0.2.35` | **The sanitizer release.** Fixes the verifier that let a document pass while still holding 身份证号, 统一社会信用代码, 律师执业证号, 银行账号, 港澳通行证, 车牌, 微信号 and 纳税人识别号 (see below). Also adds the matter-workspace rollup and two remediation endpoints: `POST /api/documents/:id/sanitize-rescan` and `PATCH /api/documents/:id/sanitize-reset`. |
-| `ghcr.io/jzkk720/pacgate-mcp:0.2.35` | Exposes 26 MCP tools to deer-flow, including `pacgate_rescan_residue` and `pacgate_reset_sanitization` for the remediation path. Note `server.py` is bind-mounted into the container, so `git pull` plus a `pacgate-mcp` restart delivers tool changes without a new image. |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.2.35` | Unchanged this release. |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.2.35` | Unchanged this release. |
-| `ghcr.io/jzkk720/ocr-service:0.2.35` | PaddleOCR extraction; first-class since 0.1.16. Its PP-OCRv4 weights are **baked into the image** from 0.1.28, so extraction needs no external model host and works offline. |
+| `ghcr.io/jzkk720/pacgate-api:0.3.9` | The 0.2.36 sanitizer release, unchanged. Fixes the verifier that let a document pass while still holding 身份证号, 统一社会信用代码, 律师执业证号, 银行账号, 港澳通行证, 车牌, 微信号 and 纳税人识别号 (see below). Also adds the matter-workspace rollup and two remediation endpoints: `POST /api/documents/:id/sanitize-rescan` and `PATCH /api/documents/:id/sanitize-reset`. |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.9` | **The redline-reachability release.** `pacgate_redline_compare` now works on documents that were never sanitized and on documents whose redacted text is all the API will serve: it sanitizes on demand and falls back to a text diff (`[-deleted-]` / `{+inserted+}`) when a `.docx` cannot be downloaded, naming the mode it used. Every failure shape carries a `repair_hint`. Previously the tool was unreachable for any `sanitized` document, because `/download` refuses binaries. Note `server.py` is bind-mounted into the container, so `git pull` plus a `pacgate-mcp` restart delivers tool changes without a new image. |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.9` | Picks up the CJK granularity fix in the `pacgate-docx` crate. Revisions on Chinese text are now word-granular (`从` `三` `个` `月` `改` `为` `12` `个` `月`) instead of deleting and re-inserting a whole sentence - the old writer split on whitespace, which Chinese does not have. |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9` | Unchanged this release. |
+| `ghcr.io/jzkk720/ocr-service:0.3.9` | PaddleOCR extraction; first-class since 0.1.16. Its PP-OCRv4 weights are **baked into the image** from 0.1.28, so extraction needs no external model host and works offline. |
 | `ghcr.io/volcengine/openviking@sha256:46f9e34c…` | Pinned by digest in `compose.prod.yaml`. Upstream public image. |
 
 > **0.2.14 is a correctness fix, not a feature release.** A client scan of a real
@@ -424,15 +424,40 @@ Expected: `{"status":"ok","healthy":true,...}`. The installer renders the
 OpenViking config (Ollama embedding + VLM) into `.env` as
 `OPENVIKING_CONF_CONTENT` and seeds the server's `ov.conf` on first boot.
 
-Functional check (optional, uses the root key from `.env`):
+Functional check (optional). Use the ACCOUNT-SCOPED service key, NOT the root key:
+since OpenViking 0.5.x `/mcp` refuses root keys with `-32001`, so a root-key probe
+reports a failure on a healthy stack. `install.ps1` provisions the service key
+automatically; `scripts/ov-issue-service-key.ps1` repairs or rotates it.
 
 ```powershell
-$key = (Get-Content .env | Select-String '^OPENVIKING_ROOT_API_KEY=').Line.Split('=')[1]
+$key = (Get-Content .env | Select-String '^OPENVIKING_SERVICE_KEY=').Line.Split('=')[1]
 $body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 curl.exe -s -X POST http://localhost:1933/mcp -H "X-API-Key: $key" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d $body
 ```
 
 Expected: a tool list including `find`, `search`, `read`, `remember`.
+
+### The extraction model is a per-machine tier
+
+OpenViking turns sessions into long-term memory with a local model whose size must
+FIT the machine's GPU. **A model that does not fit does not raise an error:**
+extraction still reports memory operations while writing none, so the stack looks
+healthy while memory quietly stops growing. Two settings, both in `.env`:
+
+| Setting | Purpose |
+|---|---|
+| (template default) | `nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB. Fits the 16 GB card in an HX370/HX470 AIPC. Correct for every standard install. |
+| `OPENVIKING_VLM_MODEL` | Opt UP on a big-memory machine only, e.g. `nemotron-3.5-bolt:74b-a9b-iq2` (24 GB) on a Ryzen AI MAX 395 with 128 GB unified. |
+
+`OPENVIKING_VLM_MODEL` lives in `.env` because `.env` survives `git pull`; editing
+`openviking/ov.conf.template` on a client machine would be silently reverted by the
+next update. `scripts/test-aipc-capacity-fit.ps1` fails if the shipping template pin
+plus the embedder exceeds the 16 GB card, so the default cannot regress.
+
+When testing memory, do NOT check for a unique token you wrote: extraction
+consolidates facts into entity documents and legitimately rewrites or drops
+per-run markers. Ask a concept-level question instead ("when is the hearing, and
+when is the expert report due?") and confirm the answer.
 
 Boundary rule: OpenViking stores conversational context only (decisions,
 preferences, working knowledge). Matter documents and T1-T4-controlled content
@@ -452,7 +477,7 @@ The script prompts for:
 - Pacgate bridge email: `qm-bridge@pacgate.local`
 - Pacgate bridge password: the one you registered in Stage 3
 
-The script generates signing secrets, creates `.env` in the qm-pacgate directory, validates the config with `qm check`, builds the sandbox image with `qm sandbox build`, fetches the static docker CLI the core shells (SHA-256 verified), and builds the `qm-pacgate-sandbox-local` exec-daemon wrapper image.
+The script generates signing secrets, creates `.env` in the qm-pacgate directory, validates the config with `qm check`, fetches the static docker CLI the core shells (SHA-256 verified), and **pulls** the `qm-pacgate-sandbox-local` exec-daemon wrapper image from GHCR — it only builds that wrapper locally if the pull fails.
 
 **QM sign-in needs an email transport.** The qm auth broker delivers sign-in
 one-time links. Two supported transports:
@@ -709,6 +734,7 @@ Run this checklist on each AIPC independently.
 ### Ollama
 
 - [ ] `ollama list` shows the required models
+- [ ] **The shipped default model (`models[0]`, ~9.8 GB) fits this host, or install was run with `-AllowCloudDefault`** - `install.ps1` stops before finishing when it does not fit; verify with `pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB <host VRAM>`. `ollama ps` reporting GPU says nothing about whether the default can load - on a 4 GB iGPU it cannot
 - [ ] **`ollama ps` shows a GPU, not `100% CPU`** - run `scripts/test-ollama-gpu-residency.ps1`, it must exit 0
 - [ ] deer-flow can call Ollama for inference
 - [ ] qm can call Ollama for inference

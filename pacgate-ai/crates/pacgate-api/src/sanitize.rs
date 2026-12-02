@@ -8,7 +8,7 @@
 //! The vault never leaves pacgate-api. Only this module reads the mapping
 //! column; restore is an API endpoint, never an MCP tool (design 3.5).
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use pacgate_core::{DataLevel, DocumentId, MatterId, TenantId, UserId};
 use pacgate_redact::detect;
 use pacgate_redact::MappingVersion;
@@ -55,6 +55,114 @@ const MARK_BLOCKED_SQL: &str = "\
 const REOPEN_BLOCKED_DOCUMENT_SQL: &str = "\
     UPDATE documents SET sanitization_state = 'pending' \
     WHERE id = $1 AND tenant_id = $2 AND sanitization_state = 'blocked'";
+
+/// Materialize this document's redacted-placeholder links into the matter-wide
+/// `entity_links` index, replacing whatever was there for this document.
+///
+/// Why here and not at insert time: a chunk may be rewritten by a re-sanitize, by a
+/// restore, or by an operator reset. Writing links as children of "the exact set of
+/// sanitized kb_chunks for this document" at PROMOTION time is the only ordering in
+/// which the tokens in the table are guaranteed to be the tokens retrieval will see.
+/// Any earlier write would either link text that is about to be deleted or miss text
+/// that replaces it.
+///
+/// Only 'sanitized' chunks are linked. A 'never' chunk is owner-authored
+/// publication, not anything the redactor attested a matter-scope for, so linking
+/// it would over-claim reach.
+///
+/// The delete-then-insert lives in ONE transaction. Splitting it would let a
+/// crash between the two drop this document's whole identity from retrieval
+/// without anyone noticing, which is worse than a stale row.
+async fn materialize_entity_links(
+    db: &sqlx::PgPool,
+    tenant_id: &TenantId,
+    matter_id: &MatterId,
+    document_id: &DocumentId,
+) -> Result<u64, ApiError> {
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal(format!("entity-link transaction failed: {e}")))?;
+
+    sqlx::query(
+        "DELETE FROM entity_links
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link reset failed: {e}")))?;
+
+    let rows = sqlx::query(
+        "SELECT id, content
+         FROM kb_chunks
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3
+           AND sanitization_state = 'sanitized'
+         ORDER BY chunk_index",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link chunk read failed: {e}")))?;
+
+    let mut inserted = 0u64;
+    for row in rows {
+        let chunk_id: uuid::Uuid = row.get("id");
+        let content: String = row.get("content");
+        for token in pacgate_rag::extract_placeholder_tokens(&content) {
+            let result = sqlx::query(
+                "INSERT INTO entity_links
+                     (tenant_id, matter_id, token, document_id, chunk_id)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.0)
+            .bind(matter_id.0)
+            .bind(&token)
+            .bind(document_id.0)
+            .bind(chunk_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal(format!("entity-link insert failed: {e}")))?;
+            inserted += result.rows_affected();
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal(format!("entity-link commit failed: {e}")))?;
+
+    Ok(inserted)
+}
+
+/// Revoke this document's identity from the matter-wide index.
+///
+/// Called on every path that un-publishes: a block verdict, a reset, or a
+/// re-ingest that found nothing. Leaving the rows behind would let retrieval
+/// surface a chunk whose source document is no longer trusted, which is a leak
+/// wearing a fresh timestamp.
+async fn delete_entity_links(
+    db: &sqlx::PgPool,
+    tenant_id: &TenantId,
+    matter_id: &MatterId,
+    document_id: &DocumentId,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM entity_links
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .execute(db)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link revoke failed: {e}")))?;
+    Ok(())
+}
 
 const REOPEN_BLOCKED_CHUNKS_SQL: &str = "\
     UPDATE kb_chunks SET sanitization_state = 'pending' \
@@ -462,20 +570,31 @@ async fn run_job_inner(
             .await
             .map_err(|e| ApiError::internal(format!("block write failed: {e}")))?
             .rows_affected();
+        // A blocked document must not be reachable by identity through the matter-
+        // scoped index either. If this fails the chunks are already 'blocked', so
+        // the text is not searchable; the rows left behind are dead references.
+        // Reported, not swallowed, so the audit log shows a revoke failure.
+        if let Err(e) = delete_entity_links(&state.db, tenant_id, matter_id, document_id).await {
+            tracing::error!(document = %document_id.as_str(), error = %e.message, "entity_links revoke after block failed");
+        }
         (0, n)
     } else if held_for_review {
         (0, 0)
     } else {
         let ingestor = pacgate_rag::ChunkIngestor::new(state.db.clone(), state.embedding.clone());
-        (
-            ingestor
-                .reingest_sanitized_chunks(tenant_id, matter_id, document_id, &outcome.text)
-                .await
-                .map_err(|e| {
-                    ApiError::internal(format!("sanitized chunk rewrite failed: {e}"))
-                })?,
-            0,
-        )
+        let n = ingestor
+            .reingest_sanitized_chunks(tenant_id, matter_id, document_id, &outcome.text)
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!("sanitized chunk rewrite failed: {e}"))
+            })?;
+        // Now that the doc's chunks carry `sanitization_state='sanitized'`, bind its
+        // redacted identities into the matter index. Failure is fatal: a published
+        // document whose entities were never linked is silently unsearchable by
+        // identity, which is exactly the silent-degradation shape this codebase
+        // treats as a defect.
+        materialize_entity_links(&state.db, tenant_id, matter_id, document_id).await?;
+        (n, 0)
     };
     let _ = if verdict_is_block {
         sqlx::query(MARK_BLOCKED_DOCUMENT_SQL)
@@ -562,18 +681,24 @@ pub struct SanitizeRequest {
 
 pub async fn sanitize_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<SanitizeRequest>,
 ) -> Result<axum::Json<JobOutcome>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
     let data_level = DataLevel::from_code(&req.data_level)
         .ok_or_else(|| ApiError::bad_request("data_level must be T1|T2|T3|T4"))?;
 
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    // Scope note: every route in this module reaches the document through
+    // `fetch_document_for_principal`, which calls `ensure_matter`, so the token
+    // allow-list is enforced even though the module never names it directly.
+    // `principal::tests::every_matter_scoped_module_consults_the_scope` pins the
+    // rule across modules; this comment is the reason this one is satisfied by
+    // delegation rather than by a local call.
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     // A blocked document is a deliberate refusal, and the rewrite path is
     // forbidden from touching blocked rows (see ingest.rs). Without an explicit
@@ -727,15 +852,15 @@ pub struct RescanResponse {
 /// decide and certify.
 pub async fn rescan_residue_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<RescanRequest>,
 ) -> Result<axum::Json<RescanResponse>, ApiError> {
-    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let rows = if req.matter_wide {
         sqlx::query(
@@ -929,11 +1054,11 @@ pub struct ResetResponse {
 /// authority, since it makes client text un-retrievable for the duration.
 pub async fn reset_sanitized_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<axum::Json<ResetResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_restore(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_restore(principal.role()?) {
         return Err(ApiError::unauthorized(
             "resetting a published document requires the admin or partner role",
         ));
@@ -941,7 +1066,7 @@ pub async fn reset_sanitized_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let document_reopened = sqlx::query(RESET_SANITIZED_DOCUMENT_SQL)
         .bind(document_id.0)
@@ -960,6 +1085,22 @@ pub async fn reset_sanitized_handler(
         .await
         .map_err(|e| ApiError::internal(format!("reset chunks failed: {e}")))?
         .rows_affected();
+
+    // A document pulled back to 'pending' must also lose its matter-scoped identity
+    // links, or the entity path can re-publish chunk text the RAG gate would now
+    // refuse. Failure is logged loudly rather than failing the un-publish itself:
+    // the document is already unreachable through the RAG gate, and blocking the
+    // operator's un-publish would be worse than a stale link row that the next
+    // materialize_entity_links pass deletes.
+    if document_reopened || chunks_reopened > 0 {
+        if let Err(e) = delete_entity_links(&state.db, &tenant_id, &doc.matter_id, &document_id).await {
+            tracing::error!(
+                error = %e.message,
+                document = %document_id.as_str(),
+                "entity_links revoke on reset failed; links may be stale"
+            );
+        }
+    }
 
     let note = if document_reopened || chunks_reopened > 0 {
         "Document returned to 'pending': not searchable, not downloadable. Re-run the sanitize job to publish it again."
@@ -1039,12 +1180,12 @@ pub struct RestoreResponse {
 /// redacted, and it produces a fresh ledger row naming the approver.
 pub async fn approve_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<ApproveRequest>,
 ) -> Result<axum::Json<ApproveResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_approve(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_approve(principal.role()?) {
         return Err(ApiError::unauthorized(
             "approval requires the admin or partner role",
         ));
@@ -1052,7 +1193,7 @@ pub async fn approve_document_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let job_uuid = req
         .job_id
@@ -1128,6 +1269,25 @@ pub async fn approve_document_handler(
     )
     .await?;
 
+    // An approval is a distinct human decision, not just another sanitize run.
+    // The sanitize path already writes its own row with approved_job_id set; this
+    // one says who released a held document and which job they approved, so the
+    // audit trail shows the two acts separately.
+    audit_row(
+        &state,
+        &tenant_id,
+        Some(&user_id),
+        &doc.matter_id,
+        &document_id,
+        AUDIT_APPROVE,
+        serde_json::json!({
+            "approved_job_id": req.job_id,
+            "data_level": data_level.code(),
+            "chunks_promoted": outcome.chunks_promoted,
+        }),
+    )
+    .await?;
+
     Ok(axum::Json(ApproveResponse {
         document_id: document_id.to_string(),
         job_id: outcome.job_id,
@@ -1141,12 +1301,12 @@ pub async fn approve_document_handler(
 /// mismatch, or any unknown placeholder - the last never resolves to a guess.
 pub async fn restore_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<RestoreRequest>,
 ) -> Result<axum::Json<RestoreResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_restore(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_restore(principal.role()?) {
         return Err(ApiError::unauthorized(
             "restore requires the admin or partner role",
         ));
@@ -1154,7 +1314,7 @@ pub async fn restore_document_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let job_uuid = req
         .job_id
@@ -1254,14 +1414,14 @@ pub struct SanitizeStatusResponse {
 
 pub async fn sanitize_status_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<axum::Json<SanitizeStatusResponse>, ApiError> {
-    let (tenant_id, _) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, _) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let doc_state: String =
         sqlx::query("SELECT sanitization_state FROM documents WHERE id = $1 LIMIT 1")

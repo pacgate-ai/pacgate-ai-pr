@@ -9,7 +9,31 @@
 
 param(
     [switch]$Update,
-    [switch]$SkipRepoPull
+    [switch]$SkipRepoPull,
+    # Proceed even when this host cannot load the shipped default model, by
+    # promoting an already-active :cloud entry to models[0] (machine-local
+    # override; the tracked config is not modified).
+    #
+    # This is deliberately opt-in. deer-flow's chat models are :cloud by accepted
+    # decision, but a client install should never START sending prompts off the
+    # machine by default - that is a decision the firm or its client signs off on,
+    # not a fallback an installer picks because a GPU is small. Without this flag
+    # an under-capacity host STOPS, with the fix printed.
+    #
+    # See deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1 (options A/B/C).
+    [switch]$AllowCloudDefault,
+    # Install the optional local decision engine (laya) as well. Off by default:
+    # the image carries a 1.2 GB checkpoint and loads both English and Chinese
+    # checkpoints at runtime, so it is a deliberate machine-sizing choice.
+    #
+    # ADDED 2026-11-29 because there was NO way to opt in. The logic below only
+    # passed `--profile laya` when a laya container ALREADY existed, which on a
+    # fresh machine it never does - so the flag was reachable only on a machine
+    # that had already been given the flag. `pacgate_clause_risk` and
+    # `pacgate_clause_flags` were permanently `available: false` on every clean
+    # install, and the printed repair hint ("docker compose --profile laya up -d
+    # laya") is the only path that worked.
+    [switch]$WithLaya
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +62,39 @@ function Get-QmPowerShell {
 }
 $QmPowerShell = Get-QmPowerShell
 
+# Discrete VRAM in GiB for THIS host, or 0 when the registry cannot answer.
+#
+# Extracted from the tier resolver below so that the model-capacity gate and the
+# tier decision read the SAME number. Two detectors that disagree is how a stack
+# earns a tier it cannot run - the exact class of defect the capacity gate exists
+# for, so this must stay one implementation.
+#
+# The registry key is used, NOT Win32_VideoController.AdapterRAM: AdapterRAM is a
+# 32-bit field and saturates at 4 GiB, so an 8 GB or 16 GB card reports the same
+# 4 GiB a small one does.
+#
+# A unified-memory iGPU reports an enormous value here (96 GiB on the dev box)
+# that is NOT usable for co-residency. Above 64 GiB it is a carve-out, not a
+# card, so it is ignored - the tier logic then falls back to system memory. That
+# keeps the dev box working without pretending its iGPU is a 96 GB accelerator.
+function Get-DiscreteVramGiB {
+    $vram = 0
+    try {
+        $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        Get-ChildItem $cls -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -match '^\d{4}$' } |
+            ForEach-Object {
+                $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                $raw = $p.'HardwareInformation.qwMemorySize'
+                if ($raw -and [int64]$raw -gt 0) {
+                    $g = [math]::Round([int64]$raw / 1GB, 1)
+                    if ($g -lt 64) { $vram = [math]::Max($vram, $g) }   # ignore UMA carve-outs
+                }
+            }
+    } catch { }
+    return $vram
+}
+
 # Resolve the residency tier for this machine from its OS-visible memory.
 #
 # WHY THIS EXISTS (measured 2026-10-20)
@@ -65,22 +122,9 @@ function Get-OllamaResidencyProfile {
         $sysGiB = [math]::Round((Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize / 1MB, 1)
     } catch { }
 
-    # Discrete VRAM, via the registry key that is NOT truncated to 4 GiB the way
-    # AdapterRAM is. A unified-memory iGPU reports an enormous value here (96 GiB
-    # on the dev box) that is NOT usable for co-residency, so it is only ever
-    # reported, never used to raise a limit.
-    $vramGiB = 0
-    try {
-        $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-        Get-ChildItem $cls -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
-            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-            $raw = $p.'HardwareInformation.qwMemorySize'
-            if ($raw -and [int64]$raw -gt 0) {
-                $g = [math]::Round([int64]$raw / 1GB, 1)
-                if ($g -lt 64) { $vramGiB = [math]::Max($vramGiB, $g) }   # ignore UMA carve-outs
-            }
-        }
-    } catch { }
+    # Discrete VRAM, from the shared detector above. Same number the capacity
+    # gate judges, so the tier and the model budget cannot disagree.
+    $vramGiB = Get-DiscreteVramGiB
 
     if ($sysGiB -ge 56) {
         # Plenty of SYSTEM memory. Whether that translates into a big tier
@@ -766,6 +810,16 @@ if ($Update -and -not $SkipRepoPull) {
                         # hypothetical. ls-files is used instead of status
                         # because status COLLAPSES whole untracked directories to
                         # "dir/" and the names would never match.
+                        # -c core.quotepath=false is required on BOTH sides. Without it
+                        # git C-quotes non-ASCII paths, and it quoted only ONE of the two
+                        # lists here: `$incoming` below passed the flag (so it produced
+                        # 法律素材脱敏范围.md) while this ls-files call did not (so `$untracked`
+                        # produced "\346\263\225...md"). The `-contains` compare then never
+                        # matched, the collision went undetected, and `git pull --ff-only`
+                        # was attempted over the operator's untracked file - the exact
+                        # destroy-my-work outcome this pre-check exists to prevent.
+                        # Measured 2026-11-25: the gate's non-ASCII case failed while every
+                        # ASCII case passed, because ASCII names are never quoted.
                         $untracked = Invoke-WithNativeStderr { @(git -c core.quotepath=false ls-files --others --exclude-standard 2>$null | Where-Object { $_ }) }
                         $collisions = @()
                         if ($untracked.Count -gt 0) {
@@ -929,6 +983,20 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # ANSI/GBK; the template carries Chinese text and must stay UTF-8.
         $conf = Get-Content $ovTemplate -Raw -Encoding UTF8
         $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
+
+        # OpenViking MEMORY-EXTRACTION model is a per-machine tier decision, not a
+        # repo constant. The pinned model must FIT the AIPC card: extraction on a
+        # model that does not fit does not error, it silently writes no memory.
+        # The template default is therefore the 9.8 GB tag that fits a 16 GB
+        # HX370/HX470 card; a big-memory box (Ryzen AI MAX 395, 128 GB) opts up here.
+        #
+        # This lives in .env because .env survives `git pull`. Editing the template
+        # on a client machine would be overwritten by the next update, silently
+        # reverting a deliberate upgrade. Unset = keep the template default.
+        $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
+        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
+            $conf = [regex]::Replace($conf, '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"', '${1}"' + $ovVlm + '"', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+        }
         $minified = ($conf -replace '(?m)^\s*//.*$', '' -replace '\r?\n', '' -replace '\s{2,}', ' ')
 
         $ovExisting = if ($envVars.ContainsKey('OPENVIKING_CONF_CONTENT')) { $envVars['OPENVIKING_CONF_CONTENT'] } else { '' }
@@ -1051,6 +1119,65 @@ $dfTemplate = ".\deer-flow-extensions-config.template.json"
 $dfRendered = ".\deer-flow-extensions-config.json"
 if (Test-Path $dfTemplate) {
         $dfKey = $envVars['OPENVIKING_ROOT_API_KEY']
+
+        # ---------------------------------------------------------------------------
+        # OpenViking 0.5.x: the ROOT key no longer opens the data API.
+        #
+        # Measured 2026-11-25 on v0.5.6: POSTing /mcp with the root key returns
+        #   -32001 "ROOT API keys cannot access tenant-scoped data APIs in api_key mode."
+        # The allow-list is /api/v1/system/*, /api/v1/admin, /observer, /console, /tasks, so
+        # the root key can still ADMINISTER but cannot READ or WRITE memory. deer-flow puts
+        # this key on every OpenViking MCP call, so on 0.5.x a root key silently disables
+        # memory recall for the whole agent - no error the model can see, just empty results.
+        #
+        # The replacement is a per-account USER key the SERVER issues (it is salted per
+        # account/user, so it cannot be derived from the root key or committed here).
+        # Provision it once through the one surface the root key may still use.
+        #
+        # Idempotent and best-effort: reuse whatever .env already holds; issue only when
+        # missing; never fail the install on it. An install that cannot reach OpenViking yet
+        # still renders with the root key (correct for 0.4.16) and is repaired later by
+        # scripts/ov-issue-service-key.ps1.
+        $dfSvcKey = $envVars['OPENVIKING_SERVICE_KEY']
+        if (-not $dfSvcKey -or $dfSvcKey -match '^change-me') {
+            $issued = $null
+            # 'Stop', so every native call goes through the shipped helper.
+            $ovAlive = (Invoke-WithNativeStderr { docker ps --filter 'name=^openviking$' --format '{{.Names}}' } | Out-String).Trim()
+            if ($ovAlive -eq 'openviking') {
+                $issueBody = '{"user_id":"pacgate-service","role":"admin"}'
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $raw = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users -H 'Content-Type: application/json' -H 'X-API-Key: '`$OPENVIKING_ROOT_API_KEY -d '$issueBody'" }
+                    if ($raw) {
+                        try { $o = ($raw | Out-String) | ConvertFrom-Json; if ($o.result.user_key) { $issued = $o.result.user_key } } catch { }
+                    }
+                    if (-not $issued) {
+                        $raw2 = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users/pacgate-service/key -H 'Content-Type: application/json' -H 'X-API-Key: '`$OPENVIKING_ROOT_API_KEY" }
+                        if ($raw2) {
+                            try { $o2 = ($raw2 | Out-String) | ConvertFrom-Json; if ($o2.result.user_key) { $issued = $o2.result.user_key } } catch { }
+                        }
+                    }
+                } finally { $ErrorActionPreference = $prevEap }
+            }
+            if ($issued) {
+                $dfSvcKey = $issued
+                $envVars['OPENVIKING_SERVICE_KEY'] = $dfSvcKey
+                $txt = Get-Content $envPath -Raw
+                $envLine = "OPENVIKING_SERVICE_KEY=$issued"
+                if ($txt -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=') {
+                    $txt = [regex]::Replace($txt, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=.*$', $envLine.Replace('$','$$$$'))
+                } else {
+                    $txt = $txt.TrimEnd() + "`r`n" + $envLine + "`r`n"
+                }
+                [System.IO.File]::WriteAllText($envPath, $txt, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "[OK] Issued the OpenViking service key (0.5.x refuses the root key on /mcp)" -ForegroundColor Green
+            } else {
+                # 0.4.16, or openviking not up yet: the root key is still what works there.
+                Write-Host "[ .. ] No OpenViking service key yet - rendering with the root key (correct for 0.4.x; run scripts/ov-issue-service-key.ps1 after upgrading)" -ForegroundColor DarkGray
+                $dfSvcKey = $dfKey
+            }
+        }
         if (-not $dfKey -or $dfKey -match '^change-me') {
             # No usable key: we cannot render. A missing file is fatal (compose
             # mounts it :ro, so deer-flow memory recall breaks); an existing file
@@ -1065,9 +1192,9 @@ if (Test-Path $dfTemplate) {
                 exit 1
             }
         } else {
-            # The template's openviking entry uses ${OPENVIKING_ROOT_API_KEY} (the
-            # server's root key), NOT ${OPENVIKING_API_KEY}. Replacing the wrong
-            # placeholder is a no-op and leaves a literal ${...} in the rendered
+            # (0.5.x) The openviking entry X-API-Key is the ACCOUNT-SCOPED service key:
+            # not the app key and not the root key, because /mcp rejects root keys.
+            # -Encoding UTF8: PS 5.1 on a Chinese-locale host decodes BOM-less files as
             # file, which makes openviking return 401 and rolls back the entire MCP
             # tool load (deer-flow uses asyncio.gather). See handbook finding #2.
             # -Encoding UTF8: PS 5.1 on a Chinese-locale host decodes BOM-less files as
@@ -1086,7 +1213,11 @@ if (Test-Path $dfTemplate) {
             # diff - the machine simply stops answering legal queries. The rule now
             # is: the template may ADD or UPDATE a server, never remove one. A
             # removal is only ever an explicit operator action.
-            $dfRaw  = (Get-Content $dfTemplate -Raw -Encoding UTF8).Replace('${OPENVIKING_ROOT_API_KEY}', $dfKey)
+            # The template's openviking entry uses the SERVICE key placeholder (0.5.x), NOT the
+            # server's root key: /mcp refuses root keys with -32001. Replacing the wrong
+            # placeholder is a no-op that leaves a literal placeholder in the rendered file,
+            # which makes openviking return 401 and rolls back the entire MCP tool load.
+            $dfRaw  = (Get-Content $dfTemplate -Raw -Encoding UTF8).Replace('${OPENVIKING_SERVICE_KEY}', $dfSvcKey)
             $dfTpl  = $null
             try { $dfTpl = $dfRaw | ConvertFrom-Json } catch { $dfTpl = $null }
 
@@ -1161,6 +1292,25 @@ if (Test-Path $dfTemplate) {
                 foreach ($k in $allKeys) {
                     if ($templateServers.ContainsKey($k)) { $mergedServers[$k] = $templateServers[$k] }
                     else { $mergedServers[$k] = $existingServers[$k] }
+                }
+
+                # A server entry the OPERATOR added on this machine is the only
+                # thing the merge preserves today, and it only looks at `mcpServers`.
+                # Top-level keys the template does not mention - notably
+                # `mcpInterceptors`, which wires our argument-rewrite interceptor -
+                # would be dropped on every re-render, and the failure is silent:
+                # MCP tools just stop getting their arguments rewritten. Preserve
+                # any top-level key the template does not declare, same rule as
+                # for servers: the template may add or update, never remove.
+                if ($null -ne $dfExisting) {
+                    try { $oldTop = $dfExisting | ConvertFrom-Json } catch { $oldTop = $null }
+                    if ($null -ne $oldTop) {
+                        foreach ($prop in $oldTop.PSObject.Properties) {
+                            if ($prop.Name -ne 'mcpServers' -and -not ($dfTpl.PSObject.Properties.Name -contains $prop.Name)) {
+                                $dfTpl | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force
+                            }
+                        }
+                    }
                 }
 
                 $dfTpl.mcpServers = [pscustomobject]$mergedServers
@@ -1458,6 +1608,161 @@ function Test-ModelInstalled([string]$tag) {
 
 $missingModels = @($requiredModels | Where-Object { -not (Test-ModelInstalled $_) })
 
+# ---------------------------------------------------------------------------
+# Model-capacity gate for the DEFAULT model - the "options C now" decision
+# recorded in deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1.
+#
+# THE FAILURE THIS PREVENTS. The shipped deer-flow config hardcodes models[0] as
+# a 9.8 GB tag and does not read PACGATE_MODEL_*, so .env cannot retarget it. On a
+# host that cannot load 9.8 GB - a 4 GB iGPU, measured 2026-10-05 - the install
+# completed with [OK] everywhere: the pull succeeded, `ollama list` showed the
+# model, and nothing failed until an agent run three stages later. The failure
+# looked like an Ollama bug and was chased as one for nine days.
+#
+# WHY IT STOPS RATHER THAN ADAPTS. Adapting silently would make every small-GPU
+# client start sending conversations to ollama.com by default. Cloud chat IS the
+# accepted decision for deer-flow, but as a deliberate act - the tracked config
+# says so in prose, and a 7.1 option-B default would invert that for every client
+# who never had the conversation. So the default posture is: stop, name the host
+# limit, print both fixes.
+#
+# -AllowCloudDefault opts into option B: promote an ALREADY-ACTIVE :cloud entry to
+# models[0] via the machine-local override, leaving the tracked config untouched.
+#
+# The capacity verdict itself comes from test-aipc-capacity-fit.ps1 (B0), not from
+# a second copy of the size table here - one source of truth, and the same code the
+# suite runs.
+# ---------------------------------------------------------------------------
+function Confirm-ModelCapacityGate {
+    $gate = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/test-aipc-capacity-fit.ps1'
+    if (-not (Test-Path $gate)) {
+        Write-Host '[WARN] capacity gate not found - skipping the models[0] check' -ForegroundColor Yellow
+        return
+    }
+
+    # The gate defaults to the 16 GB REFERENCE card. Judging that instead of the
+    # machine in front of you is precisely how a 4 GB host passed review, so the
+    # host value is passed explicitly.
+    $vram = Get-DiscreteVramGiB
+    if ($vram -le 0) {
+        Write-Host '[WARN] could not read discrete VRAM - skipping the models[0] check' -ForegroundColor Yellow
+        Write-Host '       (if this host has no discrete card, a local default cannot be proven to fit)' -ForegroundColor DarkGray
+        return
+    }
+
+    # 2>$null, never 2>&1 - same convention as the ollama/API probes above, and
+    # enforced by scripts/test-ps51-native-stderr.ps1. Under PS 5.1 a native
+    # command's stderr record becomes a terminating error when
+    # $ErrorActionPreference='Stop', so an unguarded 2>&1 here could abort the
+    # install on a successful run.
+    $out = (Invoke-WithNativeStderr {
+        & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate -VramGB ([int][math]::Ceiling($vram)) 2>$null
+    } | Out-String)
+    $gateExit = $LASTEXITCODE
+
+    # AN EMPTY OR FAILED RUN IS "CANNOT CHECK", NEVER "FITS".
+    #
+    # Reading no OVER_CAP line as a pass is the exact defect class this repo keeps
+    # re-finding: a gate that goes green on absence of evidence. If the capacity
+    # script cannot run at all, this check knows nothing and must say so.
+    if ($gateExit -ne 0 -or [string]::IsNullOrWhiteSpace($out)) {
+        Write-Host "[WARN] the capacity gate did not answer (exit $gateExit) - models[0] fit is UNVERIFIED on this host" -ForegroundColor Yellow
+        Write-Host '       Install is continuing; verify manually with:' -ForegroundColor DarkGray
+        Write-Host "         pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB $([int][math]::Ceiling($vram))" -ForegroundColor DarkGray
+        return
+    }
+
+    $b0 = @($out -split "`n" | Where-Object { $_ -match 'models\[0\].*OVER_CAP' })
+    if ($b0.Count -eq 0) {
+        Write-Host "[OK] default model fits this $vram GB host" -ForegroundColor Green
+        return
+    }
+
+    $detail = ($b0 -join ' ').Trim()
+    if (-not $AllowCloudDefault) {
+        Write-Host ''
+        Write-Host '[FAIL] the shipped default model cannot load on this host.' -ForegroundColor Red
+        Write-Host "       $detail" -ForegroundColor Red
+        Write-Host ''
+        Write-Host '       models[0] is the default a new session starts with, so the stack would' -ForegroundColor Yellow
+        Write-Host '       install cleanly and then fail on its first agent run. Two ways forward:' -ForegroundColor Yellow
+        Write-Host ''
+        Write-Host '         1. Promote a cloud entry on THIS machine only (sends chat to ollama.com):' -ForegroundColor Gray
+        Write-Host '              git pull; .\install.ps1 -Update -AllowCloudDefault' -ForegroundColor Gray
+        Write-Host '         2. Or promote a local entry that fits:' -ForegroundColor Gray
+        Write-Host '              py scripts/regen-local-model-override.py --promote <entry>' -ForegroundColor Gray
+        Write-Host '            (the tracked config is never modified by either route)' -ForegroundColor DarkGray
+        Write-Host ''
+        Write-Host '       Refusing to continue rather than shipping a stack that cannot answer.' -ForegroundColor Red
+        exit 1
+    }
+
+    # -AllowCloudDefault: promote an already-active :cloud entry. Never invent one -
+    # --promote only moves entries that EXIST in the tracked config, so the tracked
+    # config stays the single source of truth.
+    #
+    # Candidates are DERIVED from the config, not hardcoded. --promote takes the
+    # roster ENTRY NAME (`glm-5.3-flash-cloud`), which is not the model tag
+    # (`glm-5.3-flash:cloud`) - passing a tag silently matches nothing. And a
+    # hardcoded name is the stale-literal defect this repo keeps re-learning, so
+    # both are read out of the file on every install.
+    $override = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/regen-local-model-override.py'
+    if (-not (Test-Path $override)) {
+        Write-Host '[FAIL] -AllowCloudDefault was passed but scripts/regen-local-model-override.py is missing' -ForegroundColor Red
+        exit 1
+    }
+
+    $cfgPath = Join-Path $PSScriptRoot 'deer-flow-config.yaml'
+    $cloudEntries = @()
+    if (Test-Path $cfgPath) {
+        $inModels = $false; $name = $null
+        foreach ($line in [System.IO.File]::ReadAllLines($cfgPath)) {
+            if ($line -match '^models:\s*$') { $inModels = $true; continue }
+            if ($inModels -and $line -match '^[A-Za-z_]') { break }
+            if (-not $inModels) { continue }
+            if ($line -match '^\s*-\s+name:\s*(\S+)\s*$') { $name = $Matches[1]; continue }
+            if ($name -and $line -match '^\s*model:\s*(\S+)\s*$') {
+                # Bind the capture BEFORE testing it: `-match` overwrites $Matches,
+                # so reading $Matches[1] after an inner test yields ':cloud'.
+                $tag = $Matches[1]
+                if ($tag -match ':cloud$') { $cloudEntries += [pscustomobject]@{ Entry = $name; Tag = $tag } }
+                $name = $null
+            }
+        }
+    }
+
+    if ($cloudEntries.Count -eq 0) {
+        Write-Host '[FAIL] -AllowCloudDefault was passed but deer-flow-config.yaml has no ACTIVE :cloud entry.' -ForegroundColor Red
+        Write-Host '       Add one to the roster first, then re-run.' -ForegroundColor Red
+        exit 1
+    }
+
+    # 2>$null, never 2>&1: under $ErrorActionPreference='Stop' a native command's
+    # stderr record becomes a terminating error on PS 5.1, so a successful probe
+    # would abort the install. Same convention as the ollama probe above.
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+    if (-not $py) {
+        Write-Host '[FAIL] -AllowCloudDefault was passed but no python/py interpreter was found' -ForegroundColor Red
+        exit 1
+    }
+
+    $promoted = $null
+    foreach ($candidate in $cloudEntries) {
+        $r = (Invoke-WithNativeStderr { & $py.Source $override --promote $candidate.Entry 2>$null } | Out-String)
+        if ($LASTEXITCODE -eq 0) { $promoted = $candidate; break }
+        Write-Host "       '$($candidate.Entry)' not promotable: $($r.Trim())" -ForegroundColor DarkGray
+    }
+    if (-not $promoted) {
+        Write-Host '[FAIL] -AllowCloudDefault was passed but no active :cloud entry could be promoted.' -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[OK] default promoted to '$($promoted.Entry)' ($($promoted.Tag)) for this machine only" -ForegroundColor Green
+    Write-Host '     Chat now egresses to ollama.com for deer-flow sessions on this host.' -ForegroundColor Yellow
+}
+
+Confirm-ModelCapacityGate
+
 if ($missingModels.Count -eq 0) {
     Write-Host "[OK] all $($requiredModels.Count) required model(s) already present" -ForegroundColor Green
 }
@@ -1487,14 +1792,18 @@ Write-Host "`nPulling Docker images..." -ForegroundColor Cyan
 # laya-serve:0.2.20 while the rest of the stack was on 0.2.22 on 2026-11-04):
 # the update path never pulled it and never recreated it.
 #
-# The profile is only passed when laya is ALREADY present. A machine that never
-# opted in must not start pulling a 1.2 GB checkpoint it does not run, and
-# `up -d` without the flag still leaves that service stopped - which is the
-# documented supported state.
+# The profile is passed when laya is ALREADY present, or when -WithLaya asks for
+# it. A machine that never opted in must not start pulling a 1.2 GB checkpoint
+# it does not run, and `up -d` without the flag still leaves that service
+# stopped - which is the documented supported state.
 $layaPresent = (Invoke-WithNativeStderr { (docker compose -f compose.prod.yaml ps -a --format '{{.Service}}' 2>$null | Out-String) }) -split "`n" |
     Where-Object { $_.Trim() -eq 'laya' }
-$composeProfileArgs = if ($layaPresent) {
-    Write-Host "  laya profile detected - including it in pull/recreate so it does not stay stale." -ForegroundColor Gray
+$composeProfileArgs = if ($layaPresent -or $WithLaya) {
+    if ($WithLaya -and -not $layaPresent) {
+        Write-Host "  -WithLaya: installing the optional decision engine (laya)." -ForegroundColor Gray
+    } else {
+        Write-Host "  laya profile detected - including it in pull/recreate so it does not stay stale." -ForegroundColor Gray
+    }
     @('--profile', 'laya')
 } else {
     @()
@@ -1763,6 +2072,42 @@ function Invoke-Bootstrap {
         return $false
     }
 
+    # (0) The OpenViking ACCOUNT-STORE schema, before OpenViking first starts.
+    #
+    # The shipped ov.conf now selects `account_store.provider: postgres`, and that
+    # store "never creates or migrates tables" (its own init.sql header): startup
+    # FAILS - crash-loop, not a fallback - when the tables are absent. Provisioning
+    # is therefore a hard precondition of the compose file, not an optional step.
+    #
+    # Idempotent by the to_regclass check: a re-run on a provisioned box does
+    # nothing, and init.sql itself is a single transaction that must not be applied
+    # twice.
+    $ovSchema = (Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>$null | Out-String).Trim() })
+    if ($ovSchema -eq 't') {
+        Write-Host "  [OK] OpenViking account-store schema present" -ForegroundColor Green
+    }
+    else {
+        $initSql = Join-Path $PSScriptRoot '..\openviking-postgres\init.sql'
+        if (Test-Path $initSql) {
+            # Pipe the DDL in rather than redirecting the file: `<` is reserved in
+            # PowerShell and fails at PARSE time, which would break the whole
+            # installer before any step ran.
+            Invoke-WithNativeStderr { Get-Content $initSql -Raw | docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 | Out-Null } | Out-Null
+            $after = (Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>$null | Out-String).Trim() })
+            if ($after -eq 't') {
+                Write-Host "  [OK] OpenViking account-store schema applied" -ForegroundColor Green
+            }
+            else {
+                Write-Host "  [WARN] OpenViking account-store schema could not be applied." -ForegroundColor Yellow
+                Write-Host "         The openviking container will crash-loop until it is: run scripts/provision-openviking-store.ps1 on the client." -ForegroundColor Yellow
+            }
+        }
+        else {
+            Write-Host "  [WARN] openviking-postgres\init.sql is not staged, so the account-store schema cannot be applied." -ForegroundColor Yellow
+            Write-Host "         OpenViking will crash-loop until it is provisioned." -ForegroundColor Yellow
+        }
+    }
+
     # (1) The tenant. Created via the API when possible so the row matches what
     # the API expects; falls back to the documented psql path because the tenant
     # lookup is what registration needs, and a first-run API may not expose a
@@ -1956,7 +2301,7 @@ if ($LASTEXITCODE -eq 0) {
 # reads that file only at process boot. Its config carries
 # experimental.proxyTimeout, without which Next.js tears down every proxied
 # gateway call longer than its 30s default - the caller sees the failure while
-# the run keeps executing (deploy/DEFECT-frontend-proxy-timeout.md). A repo
+# the run keeps executing (deploy/defects/DEFECT-frontend-proxy-timeout.md). A repo
 # update that changes that file is inert until the process restarts, so omitting
 # this restart would leave an updated machine still broken.
 #
@@ -1978,7 +2323,7 @@ if ($Update) {
     # Frontend: next.config.js is bind-mounted (deploy/frontend-patches/files/) and
     # `next start` reads it only at boot. Its experimental.proxyTimeout is what
     # stops Next.js tearing down proxied gateway calls longer than its 30s default
-    # (deploy/DEFECT-frontend-proxy-timeout.md). Without this restart a repo update
+    # (deploy/defects/DEFECT-frontend-proxy-timeout.md). Without this restart a repo update
     # leaves the OLD config in force and an updated machine stays broken - the fix
     # would look shipped and be inert.
     $feRunning = docker compose -f compose.prod.yaml ps -q deer-flow-frontend
@@ -2459,7 +2804,54 @@ if (-not $Update) {
     #     also matches `qm-mailpit`, so a lone mailpit container reported "qm is
     #     already running" and skipped everything.
     # Ask the actual question: has qm been bootstrapped AND is it up?
-    $qmRunning = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count -ge 6
+    #
+    # The threshold is DERIVED from compose.qm.yaml, not written as a number.
+    # It was `-ge 6` for the 0.1.4 six-service topology; 0.1.18 collapsed that to
+    # core + pg, so a healthy qm reported "NOT running (2 of 6 containers up)" and
+    # "[OK] qm is already running" could never print. Replacing 6 with 2 would
+    # reproduce the same defect at the next topology change, so read the count.
+    #
+    # Counts the `services:` block only - a bare `^  name:$` match also catches the
+    # top-level `volumes:`/`networks:` entries (qm-pacgate-coredata, default, ...)
+    # and reported 5 for a two-service file when this was first written.
+    $qmComposeForCount = Join-Path $qmDir 'compose.qm.yaml'
+    $qmExpected = if (Test-Path $qmComposeForCount) {
+        # Count only services a DEFAULT `up` starts. A profile-gated service
+        # (sandbox-view uses `profiles: ["view"]`) never starts without its
+        # profile, so counting it makes a healthy machine report NOT running:
+        # measured 2026-11-30, this derived 3 while 2 containers were up, and
+        # "[OK] qm is already running" could never print.
+        #
+        # The tracker is per-service: a `profiles:` line belongs to the service
+        # block it sits in, so it is remembered for the current service and reset
+        # when the next one starts. Checking "is there a profiles: anywhere in the
+        # file" would exclude everything and report 0.
+        $inServices = $false; $n = 0
+        $currentHasProfile = $false
+        $currentIsService = $false
+        foreach ($line in (Get-Content $qmComposeForCount)) {
+            if ($line -match '^services:\s*$') { $inServices = $true; continue }
+            if ($line -match '^[a-zA-Z0-9_-]+:\s*$') {
+                # Leaving services (a top-level volumes:/networks: key).
+                if ($currentIsService -and -not $currentHasProfile) { $n++ }
+                $inServices = $false; $currentIsService = $false; $currentHasProfile = $false
+                continue
+            }
+            if (-not $inServices) { continue }
+            if ($line -match '^  ([a-zA-Z0-9_-]+):\s*$') {
+                # A new service begins; commit the previous one.
+                if ($currentIsService -and -not $currentHasProfile) { $n++ }
+                $currentIsService = $true; $currentHasProfile = $false
+                continue
+            }
+            if ($currentIsService -and $line -match '^\s+profiles:') { $currentHasProfile = $true }
+        }
+        # The last service in the file has no following key to trigger the commit.
+        if ($currentIsService -and -not $currentHasProfile) { $n++ }
+        $n
+    } else { 0 }
+    if ($qmExpected -le 0) { $qmExpected = 2 }
+    $qmRunning = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count -ge $qmExpected
     if ($qmRunning) {
         Write-Host "[OK] qm is already running - left untouched" -ForegroundColor Green
     }
@@ -2629,16 +3021,17 @@ if (-not $Update) {
                 docker compose -f compose.qm.yaml up -d
                 if ($LASTEXITCODE -eq 0) {
                     Start-Sleep -Seconds 15
-                    # Same container filter as the guard above: `qm-pacgate-` counts
-                    # the six stack services and excludes qm-mailpit.
+                    # Same derived threshold as the guard above; see the note there
+                    # for why this is read from compose instead of hardcoded (it was
+                    # 6, matching the retired 0.1.4 six-service topology).
                     $qmUp = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count
-                    if ($qmUp -ge 6) {
+                    if ($qmUp -ge $qmExpected) {
                         Write-Host "[OK] qm running ($qmUp containers)" -ForegroundColor Green
                     }
                     else {
-                        Write-Host "[WARN] only $qmUp qm container(s) up (expected 6)." -ForegroundColor Yellow
+                        Write-Host "[WARN] only $qmUp qm container(s) up (expected $qmExpected)." -ForegroundColor Yellow
                         Write-Host "       A crash-looping container is usually a config value:" -ForegroundColor Yellow
-                        Write-Host "         docker logs qm-pacgate-auth --tail 30" -ForegroundColor Gray
+                        Write-Host "         docker logs qm-pacgate-core --tail 30" -ForegroundColor Gray
                     }
                 }
                 else {
@@ -2677,7 +3070,7 @@ Write-Host ""
 Write-Host "QM (co-working workspace):" -ForegroundColor Cyan
 if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
     $qmCount = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count
-    if ($qmCount -ge 6) {
+    if ($qmCount -ge $qmExpected) {
         # PRINT THE HOST THAT ACTUALLY WORKS, not a hardcoded localhost.
         #
         # The auth service accepts a sign-in POST only from the ONE origin it derives
@@ -2693,22 +3086,48 @@ if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
         # older release hardcoded localhost and broke remote users; the hostname
         # repair broke local ones. Printing the configured value means the instruction
         # and the working instruction cannot diverge again.
-        $qmSignIn = 'http://localhost:8181'
+        # 0.1.18 collapsed web-ui/portal/admin/mailpit into `core`, and core IS the
+        # front door - sign-in is a PASSWORD form on the same port, not a magic link
+        # on a portal. The block below described the retired topology in every line:
+        # 8181 as the portal, 8182/8183 as proxied children, and Mailpit on 8025 for
+        # magic links. All four are gone, so the operator was told to open a port
+        # that answers nothing and to wait for mail that is never sent.
+        $qmSignIn = 'http://localhost:8182'
         $qmEnvForUrl = Join-Path $PSScriptRoot 'qm-pacgate/.env'
         if (Test-Path $qmEnvForUrl) {
             $mQm = [regex]::Match((Get-Content $qmEnvForUrl -Raw), '(?m)^\s*QM_PUBLIC_URL\s*=\s*(\S+)')
             if ($mQm.Success) { $qmSignIn = $mQm.Groups[1].Value.Trim().TrimEnd('/') }
         }
         Write-Host "  Running ($qmCount containers). Sign in at $qmSignIn" -ForegroundColor Gray
-        Write-Host "  (8181 is the portal FRONT DOOR - it proxies to web-ui 8182 and" -ForegroundColor Gray
-        Write-Host "   admin 8183. Opening 8182 directly skips auth.)" -ForegroundColor Gray
-        Write-Host "  Sign-in is MAGIC LINK, not a password: enter the admin email, then open" -ForegroundColor Gray
-        Write-Host "  http://localhost:8025 (Mailpit) - links are delivered there, not to a real" -ForegroundColor Gray
-        Write-Host "  inbox. Use the SAME host shown above; a different one is refused as" -ForegroundColor Gray
+        Write-Host "  (core is the single front door in 0.1.18 - the old portal/web-ui/admin" -ForegroundColor Gray
+        Write-Host "   split is gone, so there is no separate port to open.)" -ForegroundColor Gray
+        Write-Host "  Sign-in is a PASSWORD form, not a magic link. Use the admin email and" -ForegroundColor Gray
+        Write-Host "  the password set by setup-qm.ps1. No SMTP catcher is deployed." -ForegroundColor Gray
+        Write-Host "  Use the SAME host shown above; a different one is refused as" -ForegroundColor Gray
         Write-Host "  cross-origin (403). Change QM_PUBLIC_URL to switch hosts." -ForegroundColor Gray
+
+        # Say where the SANDBOXES live, because their absence from `docker ps` is
+        # read as a defect. It is not: a sandbox is created lazily per turn by core
+        # (orchestrator/sandboxes.ts -> sandbox.provision) as `qm-sbx-sandbox-<uuid>`,
+        # and it carries NO compose-project label - so it never appears in the qm
+        # stack's container list and `docker compose ps` can never show it.
+        # Reported 2026-11-29 as "the sandbox is missing from the stack"; it was
+        # working and simply not where the operator was looking.
+        $sbxAll = @(Invoke-WithNativeStderr { docker ps -a --filter 'label=qm.sandbox=1' --format '{{.Names}}' 2>$null })
+        $sbxUp = @(Invoke-WithNativeStderr { docker ps --filter 'label=qm.sandbox=1' --format '{{.Names}}' 2>$null })
+        if ($sbxAll.Count -eq 0) {
+            Write-Host "  Sandboxes: none yet - created on demand at the first exec-tool turn." -ForegroundColor Gray
+            Write-Host "    They are NOT part of this stack and never appear in 'docker compose ps'." -ForegroundColor Gray
+            Write-Host "    After the first one runs, list them with:" -ForegroundColor Gray
+            Write-Host "      docker ps -a --filter label=qm.sandbox=1" -ForegroundColor Gray
+        }
+        else {
+            Write-Host ("  Sandboxes: {0} known, {1} running (label qm.sandbox=1)" -f $sbxAll.Count, $sbxUp.Count) -ForegroundColor Gray
+            Write-Host "    Created per turn by core; NOT members of this compose stack." -ForegroundColor Gray
+        }
     }
     else {
-        Write-Host "  NOT running ($qmCount of 6 containers up). To bring it up:" -ForegroundColor Yellow
+        Write-Host "  NOT running ($qmCount of $qmExpected containers up). To bring it up:" -ForegroundColor Yellow
         Write-Host "    cd qm-pacgate" -ForegroundColor Gray
         Write-Host "    docker compose -f compose.qm.yaml up -d" -ForegroundColor Gray
         Write-Host "  Do NOT use 'qm up' - it needs a POSIX shell and cannot run here." -ForegroundColor Yellow

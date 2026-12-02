@@ -33,6 +33,40 @@ The two handoff prompts were already flagged as wrong by the repo's own
 `deploy/PLAN-CORPUS-AUDIT.md`: they pointed AIPC #2 at the layer branch and the
 pre-`jzkk720` namespace.
 
+## Sweep 2026-11-27 — point-in-time records
+
+The 2026-09-27 sweep retired documents that were *misleading*. This sweep used a
+narrower bar: **documents with zero inbound references from any live script,
+gate, workflow, compose file, or source comment.** Everything below is a dated
+audit, benchmark, handoff, incident, or regression record — historically useful,
+never an instruction. Nothing here is cited by tooling; that was verified with a
+full-tree reference index before each move.
+
+Dated records are grouped rather than tabulated because their "superseded by" is
+simply whatever shipped next. For all of them, the live sources are
+`deploy/AIPC-DEPLOYMENT-HANDBOOK.md`, `deploy/SETUP-AND-OPERATIONS.md`,
+`deploy/DEPLOYMENT-GUIDE.md`, and `plans/`.
+
+| Retired document | Kind |
+|---|---|
+| `AIPC-0.2.37-AUDIT-AND-BENCHMARK.md`, `AIPC-HX370-CAPACITY-VERDICT-2026-10-20.md` | aipc |
+| `AUDIT-2026-10-21-v0.1.34.md`, `AUDIT-2026-11-08-round-trips.md`, `AUDIT-AND-BENCHMARK-2026-10-23-v0.2.3.md`, `AUDIT-CORRECTION-2026-10-15-document-generation.md`, `AUDIT-E2E-2026-10-06.md`, `AUDIT-OUTCOME-2026-10-15-generation-and-skills.md`, `AUDIT-TOOLS-2026-10-14.md`, `E2E-AUDIT-2026-10-21-v0.1.34.md` | audit |
+| `BENCHMARK-2026-10-25-0.2.6.md`, `BENCHMARK-2026-10-29-0.2.7.md`, `BENCHMARK-REPORT-2026-09-29.md`, `BENCHMARK-REPORT-2026-10-08-E2E-LOCAL.md`, `BENCHMARK-REPORT-2026-10-09-0.1.25.md`, `BENCHMARK-REPORT-2026-10-09-v0.1.25.md`, `BENCHMARK-REPORT-2026-10-10-REGRESSION-AUDIT.md`, `BENCHMARK-REPORT-2026-10-13-v0.1.27.md`, `BENCHMARK-REPORT-2026-10-13-v0.1.28.md`, `BENCHMARK-REPORT-2026-10-14-v0.1.29.md`, `BENCHMARK-REPORT-2026-10-15-0.1.31.md`, `BENCHMARK-REPORT-2026-10-21-v0.1.34.md` | benchmark |
+| `DEFECT-cjk-findin-panic-and-mcp-timeouts.md`, `DEFECT-initialize-bootstrap-token.md`, `DEFECT-ocr-weights-not-baked.md`, `DEFECT-pdf-read-pip-install-hang.md`, `DEFECT-redactor-blocks-on-public-entities.md`, `DEFECT-release-tag-provenance.md` | defect |
+| `HANDOFF-AIPC-GENERAL.md`, `HANDOFF-UPSTREAM-RELEASE-0.1.21.md`, `HANDOFF-UPSTREAM-SHORT.md`, `HANDOVER-AIPC-UPGRADE-0.1.31.md` | handoff |
+| `ADOPTABILITY-AUDIT-2026-10-18.md`, `AUTH-ASSIGNED-USERS-DESIGN.md`, `CLEAN-CLONE-PROOF-LOG.md`, `CONCURRENCY-AND-VRAM-2026-10-21.md`, `DEV-MACHINE-CLEAR-ANALYSIS.md`, `EXTERNAL-REPO-AUDIT-AND-STACK-ROUNDTRIP-2026-11-24.md`, `MODEL-REGRESSION-AND-CAPACITY-2026-10-21-v0.1.34.md`, `MULTI-USER-ARCHITECTURE-PLAN.md`, `PRODUCTION-READINESS-2026-10-14.md`, `REINSTALL-AND-BENCHMARK-2026-10-19.md`, `RELEASE-PLAN-0.1.32.md`, `RUNTIME-VALIDATION-2026-10-11-v0.1.27.md`, `SMOKE-FULL-STACK-2026-10-15-0.1.31.md` | record |
+| `REGRESSION-REPORT-2026-10-14-v0.1.29.md` | regression |
+
+### Note on four documents this README previously kept
+
+`AUTH-ASSIGNED-USERS-DESIGN.md`, `MULTI-USER-ARCHITECTURE-PLAN.md`,
+`QM-BRINGUP-RUNBOOK.md` and `QM-BRINGUP-AUDIT-2026-09-21.md` were recorded in the
+previous revision of this README as "candidates for a future sweep" that were
+deliberately **not** retired, on the grounds that they are not misleading. That
+judgement still holds; they are retired here only because this sweep's bar was
+"zero inbound references", which they also meet. `auth.rs` and `plans/` remain the
+live source of truth for assigned-users behaviour and multi-user architecture.
+
 ## Graph artifacts
 
 `graph.html`, `GRAPH_REPORT.md`, `graphify-graph.json` and
@@ -51,7 +85,10 @@ rediscovered:
 
 - `DEFECT-workflow-mount-wrong-service.md` — still referenced by three gates
   (`test-workflow-compose-wiring.ps1`, `test-workflow-compose-wiring-mutations.ps1`,
-  `test-workflow-library-served.ps1`). Removing it would break them.
+  `test-workflow-library-served.ps1`). The 2026-11-29 restructure moved it to
+  `deploy/defects/` and rewrote those references; nothing reads it through a path,
+  so the move is safe, but the citations are live and would go stale if it were
+  archived.
 - `AIPC-UPDATE-GAP-ANALYSIS.md` — referenced by the active plan
   `plans/014-unattended-aipc-updates.md` as evidence.
 - `safe_markdown_to_pdf.py`, `safe_clarification_html_to_pdf.py`,
@@ -59,7 +96,25 @@ rediscovered:
   `plans/008-refine-user-manuals-bilingual-mermaid-pdf.md` documents with
   **root-relative** invocations and line-number citations, so moving them would
   invalidate that plan. Tidier tree, real cost: not worth it.
+- `HANDOFF-SYNC-TO-ORIGIN-MAIN.md` — **deliberately kept by the 2026-11-27 sweep
+  too.** It is linked from `docs/superpowers/plans/2026-11-08-push-local-commits.md`
+  and cited by `scripts/audit-post-deploy.ps1`, and
+  `plans/2026-11-14-cut-0.2.35-to-close-the-release-gap.md` instructs that its
+  "one thing 0.2.34 does not contain" section be **rewritten, not deleted**.
+  Archiving it would dangle a link and destroy a document a plan still owns.
+- `LOCAL-MODEL-PICKER-74B.md` — kept for the same reason: linked from three
+  `docs/superpowers/` documents and cited by `scripts/regen-local-model-override.py`
+  as the justification for the local-model override it generates.
+- `DEFECT-summarization-treadmill.md` — kept: the 74B threshold reasoning is cited
+  by `docs/superpowers/decisions/2026-11-08-billion-context-evaluation.md`. Now at
+  `deploy/defects/`.
+- `DEFECT-ps51-cjk-literal-parse-failure.md` — kept: the ASCII-only rule it explains
+  is cited by three comment blocks in `scripts/detect-literal-credentials.ps1`, and
+  the rule is live in that script's regexes. Now at `deploy/defects/`.
+
 - `AUTH-ASSIGNED-USERS-DESIGN.md`, `MULTI-USER-ARCHITECTURE-PLAN.md`,
-  `QM-BRINGUP-RUNBOOK.md`, `QM-BRINGUP-AUDIT-2026-09-21.md` — no inbound links,
-  so they are *candidates* for a future sweep, but they describe architecture
-  that has not changed. They are not misleading, which was this sweep's bar.
+  `QM-BRINGUP-RUNBOOK.md`, `QM-BRINGUP-AUDIT-2026-09-21.md` — **retired by the
+  2026-11-27 sweep above.** They were kept by the 2026-09-27 sweep on the grounds
+  that they are not misleading, which is still true; the newer sweep used a
+  different bar (zero inbound references), which they also met. See the note in
+  the 2026-11-27 section.

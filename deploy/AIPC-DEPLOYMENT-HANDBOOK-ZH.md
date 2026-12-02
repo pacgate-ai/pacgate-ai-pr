@@ -109,7 +109,7 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
   就拒绝它，于是每一次 API 调用都静默失败。现在 `install.ps1`、`setup-qm.ps1` 和
   `smoke-deer-flow-outputs.ps1` 中所有写 stderr 的调用都经由
   `Invoke-WithNativeStderr`，所有 API 调用都经由 `Invoke-ApiRequest`。详见
-  `deploy/DEFECT-ps51-native-stderr.md`。）
+  `deploy/defects/DEFECT-ps51-native-stderr.md`。）
 - **无需 `docker login ghcr.io`**——Pacgate 运行时镜像以**公开** GHCR 包发布
   （见 Stage 0）。
 
@@ -121,11 +121,11 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
 
 | 镜像 | 状态 |
 |---|---|
-| `ghcr.io/jzkk720/pacgate-api:0.2.35` | **脱敏修复版本。** 修正了校验器，使其不再在文档仍含身份证号、统一社会信用代码、律师执业证号、银行账号、港澳通行证、车牌、微信号、纳税人识别号时判为通过（详见下文）。同时保留案件工作区汇总视图，并新增两个补救接口：`POST /api/documents/:id/sanitize-rescan` 与 `PATCH /api/documents/:id/sanitize-reset`。 |
-| `ghcr.io/jzkk720/pacgate-mcp:0.2.35` | 向 deer-flow 暴露 26 个 MCP 工具，其中 `pacgate_rescan_residue` 与 `pacgate_reset_sanitization` 供补救流程使用。注意 `server.py` 以 bind-mount 挂入容器，因此 `git pull` 加 `pacgate-mcp` 重启即可获得这些工具，无需新镜像。 |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.2.35` | 本版本未变更。 |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.2.35` | 本版本未变更。 |
-| `ghcr.io/jzkk720/ocr-service:0.2.35` | PaddleOCR 抽取服务；自 0.1.16 起为一等镜像。自 0.1.28 起，其 PP-OCRv4 权重已**内置于镜像**，抽取无需外部模型站点，可离线运行。 |
+| `ghcr.io/jzkk720/pacgate-api:0.3.9` | 即 0.2.36 的脱敏修复内容，未再变更。修正了校验器，使其不再在文档仍含身份证号、统一社会信用代码、律师执业证号、银行账号、港澳通行证、车牌、微信号、纳税人识别号时判为通过（详见下文）。同时保留案件工作区汇总视图，并新增两个补救接口：`POST /api/documents/:id/sanitize-rescan` 与 `PATCH /api/documents/:id/sanitize-reset`。 |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.9` | **红线可比对版本。** `pacgate_redline_compare` 现在对从未脱敏的文档、以及接口只提供脱敏正文的文档均可用：按需脱敏，并在无法下载 `.docx` 时退化为文本差异（`[-删除-]` / `{+新增+}`），并明确回报所用模式。各类失败均带 `repair_hint`。此前凡是 `sanitized` 文档该工具都不可达，因为 `/download` 拒绝返回二进制。注意 `server.py` 以 bind-mount 挂入容器，因此 `git pull` 加 `pacgate-mcp` 重启即可获得工具变更，无需新镜像。 |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.9` | 收录 `pacgate-docx` crate 的中文粒度修复。中文修订现为词级粒度（`从` `三` `个` `月` `改` `为` `12` `个` `月`），不再整句删除后重插——旧实现按空白分词，而中文没有空白。 |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9` | 本版本未变更。 |
+| `ghcr.io/jzkk720/ocr-service:0.3.9` | PaddleOCR 抽取服务；自 0.1.16 起为一等镜像。自 0.1.28 起，其 PP-OCRv4 权重已**内置于镜像**，抽取无需外部模型站点，可离线运行。 |
 | `ghcr.io/volcengine/openviking@sha256:46f9e34c…` | 在 `compose.prod.yaml` 中按摘要固定。上游公开镜像。 |
 
 > **0.2.14 是正确性修复，不是功能版本。** 客户扫描真实扫描件时返回
@@ -412,8 +412,8 @@ cd C:\pacgate-ai-pr\deploy\client-bundle
 - Pacgate 桥接密码：你在 Stage 3 中注册的那个
 
 脚本会生成签名密钥，在 qm-pacgate 目录中创建 `.env`，用 `qm check` 验证配置，
-用 `qm sandbox build` 构建沙箱镜像，取得（SHA-256 校验后的）核心容器所需的
-静态 docker CLI，并构建 `qm-pacgate-sandbox-local` exec-daemon 包装镜像。
+取得（SHA-256 校验后的）核心容器所需的静态 docker CLI，并从 GHCR **拉取**
+`qm-pacgate-sandbox-local` exec-daemon 包装镜像；仅当拉取失败时才在本机构建。
 
 **QM 登录需要邮件传输。** qm 的 auth 代理发送一次性登录链接。支持两种传输：
 
@@ -642,6 +642,7 @@ docker network connect pacgate-ai-bundle_default qm-pacgate-core
 ### Ollama
 
 - [ ] `ollama list` 显示所需模型
+- [ ] **随包发布的默认模型（`models[0]`，约 9.8 GB）能在本机加载，或安装时使用了 `-AllowCloudDefault`** - 装不下时 `install.ps1` 会在完成前停止；用 `pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB <主机显存>` 复核。`ollama ps` 显示 GPU 并不能说明默认模型能加载 - 在 4 GB 核显上它装不下
 - [ ] **`ollama ps` 的 PROCESSOR 列显示 GPU，而不是 `100% CPU`** - 运行 `scripts/test-ollama-gpu-residency.ps1`，退出码必须为 0
 - [ ] deer-flow 可以调用 Ollama 进行推理
 - [ ] qm 可以调用 Ollama 进行推理

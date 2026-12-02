@@ -76,6 +76,14 @@ try {
             '(ghcr\.io/jzkk720/[a-z0-9\-]+:)(?<v>\d+\.\d+\.\d+)'
         )
 
+        # The QM deployment pins its own derived images. They are published by
+        # the same workflow as the bundle images, so a bump that skips this file
+        # leaves qm on the previous release while pacgate-api moves - the split
+        # state the provenance gate then reports as a mixed revision.
+        'deploy/qm-pacgate/compose.qm.yaml' = @(
+            '(ghcr\.io/jzkk720/[a-z0-9\-]+:)(?<v>\d+\.\d+\.\d+)'
+        )
+
         # NOTE: the following files are deliberately NOT bumped. They contain
         # 0.1.x strings, but as HISTORICAL FACTS, not pins:
         #
@@ -552,7 +560,7 @@ try {
     # NAMESPACE: jzkk720 is the release authority and the only namespace clients pull
     # from. This line named the retired `pacgate-ai` mirror, so following it verbatim
     # checked the wrong namespace and reported 404s that looked like a broken release.
-    Write-Output "  3. python scripts/check-ghcr-anon.py $To pacgate-api pacgate-mcp ocr-service deer-flow-pacgate deer-flow-frontend-pacgate laya-serve"
+    Write-Output "  3. python scripts/check-ghcr-anon.py $To pacgate-api pacgate-mcp ocr-service deer-flow-pacgate deer-flow-frontend-pacgate laya-serve openviking-postgres qm-pacgate-sandbox-local"
     Write-Output "  4. pwsh -File scripts/test-release-provenance.ps1 -Version $To   # the objective done-signal"
 }
 finally {

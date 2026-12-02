@@ -9,6 +9,26 @@ auth happens inside pacgate-api. The MCP server authenticates once at startup
 using `PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD` (or `PACGATE_JWT_TOKEN`) and
 forwards a Bearer token on every call.
 
+Attested callers (qm)
+---------------------
+qm attests the principal behind each `callTool` with an `x-qm-actor` header plus
+an optional `x-qm-actor-aliases` JSON array of alternative ids for the same
+person. When that header is present this server acts as THAT principal instead of
+the shared service identity — otherwise an attorney-scoped sandbox would reach
+admin-only tools (e.g. `pacgate_reset_sanitization`) through an identity-laundering
+proxy, which is privilege escalation.
+
+Resolution is by credential: pacgate-api exposes no impersonation or token-minting
+route (verified live 2026-11-30 — `/api/auth/impersonate`, `/api/auth/token`,
+`/api/auth/act-as` all 404), so the only way to hold a token for a principal is to
+log in as it with its own password. Those passwords come from
+`PACGATE_MCP_ACTOR_CREDENTIALS`, a JSON object of `{"email": "password"}`. An actor
+with no provisioned credential is REFUSED — the call fails loudly. It never falls
+back to the service account: a silent fallback is the defect this exists to fix.
+
+A request with no actor header (deer-flow, stdio transports, tests) behaves
+exactly as before: the single service account.
+
 Exposed tools:
     pacgate_kb_search         — query the internal per-matter RAG store
                                (GET /api/kb/search?matter_id=&q=&top_k=&max_data_level=)
@@ -63,7 +83,8 @@ import base64
 import json
 import logging
 import os
-from typing import Any
+import threading
+from typing import Any, Sequence
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -94,32 +115,121 @@ mcp = FastMCP(
 )
 
 
-class PacgateApi:
-    """Minimal authenticated client for pacgate-api."""
+class ActorUnresolved(PermissionError):
+    """An attested caller could not be resolved to a pacgate principal.
 
-    def __init__(self) -> None:
+    Inherits PermissionError because the correct reading of "I do not know who this
+    is" is REFUSAL, not "act as the service account". Raising is the whole point: a
+    fallback to the admin identity is the privilege-escalation defect this
+    mechanism exists to prevent.
+    """
+
+
+class PacgateApi:
+    """Minimal authenticated client for pacgate-api.
+
+    `PacgateApi()` is the process-wide SERVICE identity
+    (`PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD`, or `PACGATE_JWT_TOKEN`).
+    `PacgateApi.for_actor(...)` is a client authenticated as an attested caller.
+    Neither can silently become the other.
+    """
+
+    def __init__(self, *, actor: str | None = None) -> None:
         self.base_url = os.environ.get(
             "PACGATE_API_URL", "http://pacgate-api:8080"
         ).rstrip("/")
-        self.email = os.environ.get("PACGATE_API_EMAIL", "")
-        self.password = os.environ.get("PACGATE_API_PASSWORD", "")
-        self.jwt_token = os.environ.get("PACGATE_JWT_TOKEN", "")
+        self.actor = actor
+        if actor is None:
+            self.email = os.environ.get("PACGATE_API_EMAIL", "")
+            self.password = os.environ.get("PACGATE_API_PASSWORD", "")
+            self.jwt_token = os.environ.get("PACGATE_JWT_TOKEN", "")
+        else:
+            # An actor client holds its OWN principal's credential. It never
+            # inherits PACGATE_JWT_TOKEN (which is the service token) and never
+            # inherits the service email/password.
+            self.email, self.password = _actor_credential(actor)
+            self.jwt_token = ""
         self.timeout = float(os.environ.get("PACGATE_MCP_TIMEOUT", "60"))
         self._client = httpx.Client(timeout=self.timeout)
-        if not self.jwt_token and self.email and self.password:
+        # An ACTOR holding a scoped service token has no password and must still
+        # authenticate, so this cannot be gated on the password alone.
+        if self.actor and _service_token_for(self.actor):
+            self.jwt_token = self._login()
+        elif not self.jwt_token and self.email and self.password:
             self.jwt_token = self._login()
 
+    @classmethod
+    def for_actor(cls, actor: str, aliases: Sequence[str] = ()) -> PacgateApi:
+        """Return a client authenticated as the attested caller.
+
+        `aliases` are alternative ids for the SAME person (qm sends them as
+        `x-qm-actor-aliases`); they are tried in order after the primary id. The
+        cache is keyed on the primary id so a caller with aliases does not pay a
+        login per call.
+
+        Raises `ActorUnresolved` when no candidate resolves. It does not fall back
+        to the service account.
+        """
+        key = (actor or "").strip()
+        if not key:
+            raise ActorUnresolved("the attested caller id is empty")
+
+        with _actor_lock:
+            cached = _actor_clients.get(key)
+            if cached is not None:
+                return cached
+
+            candidates: list[str] = [key]
+            for alias in aliases:
+                candidate = str(alias or "").strip()
+                if candidate and candidate not in candidates:
+                    candidates.append(candidate)
+
+            failures: list[str] = []
+            for candidate in candidates:
+                try:
+                    client = cls(actor=candidate)
+                except ActorUnresolved as exc:
+                    failures.append(f"{candidate}: {exc}")
+                    continue
+                except Exception as exc:  # login rejected, network, bad response
+                    failures.append(f"{candidate}: {type(exc).__name__}: {exc}")
+                    continue
+
+                # First success wins; the cache entry is the caller's PRIMARY id so
+                # later calls for this caller skip resolution entirely.
+                _actor_clients[key] = client
+                return client
+
+        raise ActorUnresolved(
+            "refusing to act: the attested caller could not be resolved to a "
+            "pacgate principal, and this server will not fall back to the service "
+            "account. Attempted: " + "; ".join(failures)
+        )
+
     def _login(self) -> str:
+        # A PREDEFINED service token needs no login: it IS the credential. This is
+        # the qm-worker path - authority comes from the token's matter allow-list,
+        # not from a password this server would have to store per worker.
+        service_token = _service_token_for(self.email) if self.actor else None
+        if service_token:
+            logger.info("Using a scoped service token for actor %s", self.actor)
+            return service_token
+        token = self._login_for(self.email, self.password)
+        logger.info("Authenticated with pacgate-api as %s", self.email)
+        return token
+
+    def _login_for(self, email: str, password: str) -> str:
+        """Log in as one principal and return its bearer token."""
         resp = self._client.post(
             f"{self.base_url}/api/auth/login",
-            json={"email": self.email, "password": self.password},
+            json={"email": email, "password": password},
             headers={"Content-Type": "application/json"},
         )
         resp.raise_for_status()
         token = resp.json().get("token", "")
         if not token:
             raise ValueError("pacgate-api login did not return a token")
-        logger.info("Authenticated with pacgate-api")
         return token
 
     def _relogin(self) -> None:
@@ -247,12 +357,226 @@ class PacgateApi:
 # reachable; auth is refreshed on first tool call if needed.
 _client: PacgateApi | None = None
 
+# Actor clients, keyed by the caller's PRIMARY id. A token lives 24 h
+# (pacgate-api: `Duration::hours(24)`), so reusing it here is what keeps an
+# attested caller from paying a password login on every tool call; the 401-retry
+# in `_request` already re-logins when the cached token expires.
+#
+# Guarded by `_actor_lock` wherever it is read or written: a concurrent burst from
+# one caller must log in once, and a half-built client must never be cached.
+_actor_clients: dict[str, PacgateApi] = {}
+_actor_lock = threading.RLock()
+
+ACTOR_HEADER = "x-qm-actor"
+ACTOR_ALIASES_HEADER = "x-qm-actor-aliases"
+
+# JSON object mapping an attested caller id to that principal's pacgate-api
+# password, e.g. {"bridge@pacgate-law.com": "..."}. Deliberately an explicit
+# allow-list rather than "try the service password for every email": the actor
+# id arrives on a request header, so guessing would turn this server into an
+# oracle for which emails exist.
+ACTOR_CREDENTIALS_ENV = "PACGATE_MCP_ACTOR_CREDENTIALS"
+
+# JSON object mapping an attested caller id to a SCOPED SERVICE TOKEN minted by a
+# pacgate admin, e.g. {"bridge@pacgate-law.com": "<jwt>"}.
+#
+# THIS IS THE PREFERRED MECHANISM, and it exists so the password map above is not
+# needed. Design note 2026-12-01, section 1: giving each qm worker a pacgate-api
+# password puts N passwords in one env var, grants no scope, and cannot be revoked
+# short of a password change. A service token carries its own matter allow-list and
+# an 8-hour expiry, so authority is bounded by construction.
+#
+# A token entry wins over a password entry for the same actor. That ordering is
+# deliberate: an operator migrating from passwords to tokens should get the scoped
+# path as soon as the token is present, not after they remember to delete the
+# password.
+ACTOR_TOKENS_ENV = "PACGATE_MCP_ACTOR_TOKENS"
+
+
+def _actor_tokens() -> dict[str, str]:
+    """Parse `PACGATE_MCP_ACTOR_TOKENS`, tolerating a bad value at runtime.
+
+    Same failure policy as `_actor_credentials`: a malformed value resolves NO actor,
+    which refuses calls instead of widening access.
+    """
+    raw = os.environ.get(ACTOR_TOKENS_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error("%s is not valid JSON; no service token is available", ACTOR_TOKENS_ENV)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.error("%s must be a JSON object of actor -> token", ACTOR_TOKENS_ENV)
+        return {}
+    return {str(k).strip().lower(): str(v).strip() for k, v in parsed.items() if k and v}
+
+
+def _service_token_for(actor: str) -> str | None:
+    """Return the scoped service token for `actor`, or None.
+
+    Case-insensitive for the same reason as `_actor_credential`: pacgate-api
+    lowercases addresses, so two ids differing only in case are one principal.
+    """
+    if not actor:
+        return None
+    return _actor_tokens().get(actor.strip().lower())
+
+
+def _actor_credentials() -> dict[str, str]:
+    """Parse `PACGATE_MCP_ACTOR_CREDENTIALS`, tolerating a bad value at runtime.
+
+    Parsed per lookup rather than at import: the env is read once at startup in
+    the shipped container, but tests and operators can set it without a rebuild.
+    A malformed value resolves NO actor, which refuses calls instead of widening
+    access.
+    """
+    raw = os.environ.get(ACTOR_CREDENTIALS_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error(
+            "%s is not valid JSON; no attested caller can be resolved",
+            ACTOR_CREDENTIALS_ENV,
+        )
+        return {}
+    if not isinstance(parsed, dict):
+        logger.error("%s must be a JSON object of email -> password", ACTOR_CREDENTIALS_ENV)
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if k and v}
+
+
+def _actor_credential(actor: str) -> tuple[str, str]:
+    """Return `(email, password)` for an attested caller, or refuse.
+
+    Case-insensitive on the email because pacgate-api lowercases addresses; an
+    actor id that differs only in case is the same principal.
+    """
+    wanted = actor.strip()
+
+    # A scoped service token IS the credential, so an actor with a token needs no
+    # password. Checked BEFORE the password map so migrating an operator off
+    # passwords only requires adding the token, not also deleting the password.
+    if _service_token_for(wanted):
+        return wanted, ""
+
+    credentials = _actor_credentials()
+    if wanted in credentials:
+        return wanted, credentials[wanted]
+    lowered = wanted.lower()
+    for email, password in credentials.items():
+        if email.lower() == lowered:
+            return email, password
+    raise ActorUnresolved(
+        f"no pacgate-api credential or service token is provisioned for {wanted!r} "
+        f"(set {ACTOR_TOKENS_ENV}, or {ACTOR_CREDENTIALS_ENV}). Refusing rather than "
+        "acting as the service account."
+    )
+
+
+def _request_headers() -> Any | None:
+    """Headers of the current MCP request, or None outside a request.
+
+    `RequestContext.request` is a starlette Request carrying the inbound headers;
+    both actor helpers read from here so the two cannot diverge. Every failure
+    mode collapses to None deliberately - stdio transport, a direct function call
+    and the test harness all have no request, and that must be a normal state
+    (the service account) rather than an exception.
+    """
+    try:
+        context = mcp.get_context()
+        if context is None:
+            return None
+        request = context.request_context.request
+    except (ValueError, LookupError, AttributeError):
+        # `Context.request_context` raises ValueError outside a request;
+        # FastMCP.get_context may itself raise LookupError on some versions.
+        return None
+    return getattr(request, "headers", None)
+
+
+def current_actor() -> str | None:
+    """The attested caller for the current MCP request, or None.
+
+    qm sends `x-qm-actor` on every `callTool`; the request is reachable through
+    the FastMCP request context (`RequestContext.request` is a starlette Request
+    with `.headers`).
+
+    Returns None when there is no request context (stdio transport, a direct
+    function call, tests) and when the header is absent, so an ordinary
+    deer-flow call keeps its existing single-identity behaviour.
+
+    Raises `ActorUnresolved` when the header is PRESENT but blank: the caller
+    claimed an identity that cannot be honoured, and silently treating that as
+    "no actor" would hand it the service account.
+    """
+    headers = _request_headers()
+    if headers is None:
+        return None
+
+    value = headers.get(ACTOR_HEADER)
+    if value is None:
+        return None
+    actor = value.strip()
+    if not actor:
+        raise ActorUnresolved(
+            f"{ACTOR_HEADER} was sent but is empty; refusing rather than acting "
+            "as the service account."
+        )
+    return actor
+
+
+def current_actor_aliases() -> list[str]:
+    """Alternative ids for the current attested caller, in the order sent.
+
+    `x-qm-actor-aliases` is a JSON array. A malformed value yields no aliases
+    rather than failing the call: aliases only ever WIDEN resolution for an
+    actor that was already attested by the primary header, and a broken alias
+    list must not turn a legitimate call into an error.
+    """
+    headers = _request_headers()
+    if headers is None:
+        return []
+    raw = headers.get(ACTOR_ALIASES_HEADER)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("%s is not valid JSON; ignoring aliases", ACTOR_ALIASES_HEADER)
+        return []
+    if isinstance(parsed, str):
+        return [parsed]
+    if not isinstance(parsed, list):
+        return []
+    return [str(item).strip() for item in parsed if str(item or "").strip()]
+
 
 def get_client() -> PacgateApi:
+    """The client a tool should use for THIS call.
+
+    Attested caller present -> a client authenticated as that principal.
+    No actor header        -> the process-wide service account (unchanged
+                              behaviour for deer-flow and every non-qm caller).
+
+    The ~29 tool handlers all call this, so routing identity here fixes them all
+    without touching a single call site.
+
+    An actor header that cannot be resolved raises `ActorUnresolved`. That is
+    deliberate and is the entire point of the mechanism: falling back to the
+    admin service account is exactly the identity laundering being fixed.
+    """
     global _client
-    if _client is None:
-        _client = PacgateApi()
-    return _client
+    actor = current_actor()
+    if actor is None:
+        with _actor_lock:
+            if _client is None:
+                _client = PacgateApi()
+            return _client
+    return PacgateApi.for_actor(actor, current_actor_aliases())
 
 
 def _handle_error(resp: httpx.Response) -> None:
@@ -1392,9 +1716,22 @@ def _laya_url() -> str:
     return os.environ.get("PACGATE_LAYA_URL", LAYA_DEFAULT_URL).rstrip("/")
 
 
+def _laya_timeout() -> float:
+    """Read PACGATE_LAYA_TIMEOUT once, for every laya call site.
+
+    2026-11-28: `_laya_post` and the /route caller each read this var inline with
+    their own "60" default. Two reads of one tunable is the same defect class as
+    PACGATE_SANITIZE_TIMEOUT, which had diverged to 600 vs 700 and silently shortened
+    one code path. They agree today at 60, which is exactly why this is worth removing
+    now rather than after someone edits one of them. test-mcp-repair-hints section 6
+    fails any tunable that is read more than once.
+    """
+    return float(os.environ.get("PACGATE_LAYA_TIMEOUT", "60"))
+
+
 def _laya_post(payload: dict[str, Any]) -> dict[str, Any]:
     """POST to laya-serve, or raise _LayaUnavailable."""
-    timeout = float(os.environ.get("PACGATE_LAYA_TIMEOUT", "60"))
+    timeout = _laya_timeout()
     try:
         resp = httpx.post(_laya_url(), json=payload, timeout=timeout)
     except httpx.HTTPError as exc:
@@ -1433,17 +1770,61 @@ def _laya_truncation(usage: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(usage, dict) or not usage.get("truncated"):
         return None
     dropped = usage.get("state_tokens_dropped")
+    read = usage.get("state_tokens")
     return {
         "partial": True,
         "state_tokens_dropped": dropped,
-        "state_tokens_read": usage.get("state_tokens"),
+        "state_tokens_read": read,
         "note": (
             "The clause exceeded laya's window and the tail was dropped before "
             "judgement, so these numbers describe only the part that was read. "
             "Do not treat an absence of flags in the dropped text as absence of "
             "risk. Split the clause, or raise max_len for this deployment."
         ),
+        # Pacgate 2026-11-22: `repair_hint` rather than a bare description.
+        # Idea taken from OpenDCAI/DataFlow-WebUI's `PipelineValidationIssue`,
+        # which carries `suggested_fields` and `repair_hint` so the caller can
+        # self-correct instead of looping (plans/035-repo-evaluation-and-integration.md P1).
+        # A description of the fault ("the tail was dropped") is not actionable; a
+        # computed next step is. This one names the split so the model does not have
+        # to infer how much to cut.
+        "repair_hint": _truncation_repair_hint(read, dropped),
     }
+
+
+def _truncation_repair_hint(
+    read: int | None, dropped: int | None
+) -> dict[str, Any]:
+    """Turn a truncation into a concrete, computed next step.
+
+    Returns the suggested split point rather than an instruction to "split the
+    clause", because the useful part - how much to cut - is arithmetic the caller
+    should not have to redo, and getting it wrong silently re-truncates on retry.
+
+    Every number is derived; nothing is asserted when laya does not report enough
+    to derive it. A hint that guesses is worse than no hint, because a model will
+    follow it.
+    """
+    hint: dict[str, Any] = {
+        "action": "split_clause",
+        "reason": "the judged text was a prefix; a verdict over a prefix is not a verdict about the clause",
+    }
+    try:
+        if isinstance(read, (int, float)) and isinstance(dropped, (int, float)):
+            total = int(read) + int(dropped)
+            if total > 0 and dropped > 0:
+                hint["suggested_max_chars"] = int(read)
+                hint["fraction_read"] = round(read / total, 3)
+                hint["suggested_parts"] = -(-total // int(read)) if read else None
+                hint["suggested_fields"] = ["clause"]
+    except (TypeError, ZeroDivisionError):  # pragma: no cover - defensive
+        pass
+    hint["retry"] = (
+        "Re-call with the clause split at a clause boundary (；。;.) into parts no "
+        "larger than suggested_max_chars, then judge each part and combine. Do not "
+        "re-call with the same text: it will truncate identically."
+    )
+    return hint
 
 
 def _laya_unavailable_result(tool: str, exc: Exception) -> str:
@@ -1456,6 +1837,30 @@ def _laya_unavailable_result(tool: str, exc: Exception) -> str:
                 "laya is an optional local decision engine. The clause tools are "
                 "inactive until a laya service is configured for this deployment."
             ),
+            # Same principle as `repair_hint` above: name the next step. The
+            # description-only version left a caller with "laya is not configured"
+            # and no path forward, which in practice produced retries of the SAME
+            # call rather than a different one.
+            "repair_hint": {
+                "action": "configure_service",
+                # 2026-11-28: this listed PACGATE_LAYA_API_KEY, which does not exist
+                # anywhere in the stack. server.py reads only PACGATE_LAYA_URL, and
+                # laya-serve's own Dockerfile says plainly "No LAYA_API_KEY: this
+                # service is reachable only on the compose network, and requiring a
+                # key would contradict the reason we picked a local engine over a
+                # metered API." A repair hint that names a non-existent variable sends
+                # an operator looking for a secret to configure when the real step is
+                # to enable the image. The gate (test-laya-tools L5) asserts exactly
+                # this: no key or bearer auth is required to reach laya.
+                "requires": ["PACGATE_LAYA_URL", "LAYA_IMAGE", "profile:laya"],
+                "enable": "docker compose --profile laya up -d laya",
+                "note": (
+                    "This tool cannot produce a number without a laya service. "
+                    "Retrying will not help; configure the endpoint or route the "
+                    "clause to a reasoning model instead."
+                ),
+                "retry": "none — the call is correct, the deployment is incomplete",
+            },
         },
         ensure_ascii=False,
         indent=2,
@@ -1570,6 +1975,21 @@ def _laya_withheld_result(tool: str, clause: str) -> str:
             },
             "use_instead": instead,
             "validated_languages": ["en"],
+            # Pacgate 2026-11-22 (plan 035 P1): `use_instead` names the right tool
+            # but not the call. A caller that has to re-derive the arguments often
+            # re-issues the same failing call, so the repair names the concrete
+            # substitute including its arguments.
+            "repair_hint": {
+                "action": "call_other_tool",
+                "tool": "pacgate_clause_risk",
+                "arguments": {"clause": "<the same clause text>"},
+                "note": (
+                    "pacgate_clause_risk has a Chinese-calibrated path and is the "
+                    "supported route for this text; pacgate_clause_flags must not "
+                    "be retried for Chinese."
+                ),
+                "retry": "do not retry this tool with Chinese text",
+            },
         },
         ensure_ascii=False,
         indent=2,
@@ -1770,6 +2190,10 @@ def pacgate_clause_risk(
                     ),
                     "usage": data.get("usage"),
                     "routing": data.get("routing"),
+                    # Plan 035 P1: this branch refuses with a reason but no
+                    # computed next step, so a caller re-issues the same clause and
+                    # gets the same refusal. Same hint shape as the English path.
+                    "repair_hint": partial.get("repair_hint"),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1947,7 +2371,7 @@ def pacgate_route_language(
     if lang_guess:
         payload["lang_guess"] = lang_guess
     try:
-        timeout = float(os.environ.get("PACGATE_LAYA_TIMEOUT", "60"))
+        timeout = _laya_timeout()
         route_url = _laya_url().replace("/systemone", "/route")
         resp = httpx.post(route_url, json=payload, timeout=timeout)
         if resp.status_code >= 400:
@@ -1975,6 +2399,825 @@ def pacgate_route_language(
         ensure_ascii=False,
         indent=2,
     )
+
+
+# ── DOCX redline ─────────────────────────────────────────────────────────────
+#
+# These three tools exist so a generated draft can come back to the reviewer as a
+# Word redline they accept or reject, rather than as a narrative diff. The engine
+# is `docx-scalpel` (MIT); see redline.py for what is verified and why the
+# accept/reject contract is asserted rather than assumed.
+#
+# They take their text straight from pacgate-api documents, so the agent never
+# has to round-trip base64 through the model's context.
+
+
+def _read_document_bytes(document_id: str, version: int | None) -> bytes:
+    """Fetch a stored document's raw bytes from pacgate-api."""
+    client = get_client()
+    path = f"/api/documents/{document_id}/download"
+    if version is not None:
+        path += f"?version={version}"
+    resp = client.get(path)
+    _handle_error(resp)
+    return resp.content
+
+
+def _redline_unavailable(tool: str, exc: Exception) -> str:
+    return json.dumps(
+        {
+            "tool": tool,
+            "available": False,
+            "reason": str(exc),
+            "hint": (
+                "Rebuild the pacgate-mcp image with deploy/pacgate-mcp/requirements.txt; "
+                "docx-scalpel ships a self-contained manylinux wheel and needs no .NET."
+            ),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _resolve_via_server(
+    base_document_id: str, revised_document_id: str, mode: str
+) -> tuple[str, str] | None:
+    """Resolve a redline server-side and return `(text, note)`. None when absent.
+
+    WHY THE SERVER RESOLVES (measured 2026-11-30, live stack, matter 56b7550f)
+
+    This tool used to read the stored redline back through
+    `GET /api/documents/:id/download` and hand the bytes to Docxodus. For a
+    `docx`-format document that route serves the REDACTED TEXT by design (the
+    2026-11-03 P0 fix: a `sanitized` label must never serve original bytes).
+    Measured: the redline download returned `text/markdown`, 161 bytes, and
+    Docxodus reported "File contains corrupted data" - correctly, because it was
+    handed markdown where a zip was expected.
+
+    So the question "what does this say if I accept?" is answered where the
+    package already lives. `POST /api/documents/:id/redline/:other_id/resolve/:mode`
+    returns the resolved TEXT, which also keeps a package from crossing a boundary
+    it is not allowed to cross.
+
+    Returns None for a 404 (an older pacgate-api) so the caller falls back to the
+    in-process path rather than failing outright.
+    """
+    client = get_client()
+    try:
+        resp = client.post(
+            f"/api/documents/{base_document_id}/redline/{revised_document_id}/resolve/{mode}",
+            timeout=180.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - any transport failure means "fall back"
+        logger.info("server resolve unavailable (%s); falling back", type(exc).__name__)
+        return None
+
+    if resp.status_code == 404:
+        logger.info("server resolve route not present (404); falling back")
+        return None
+    if resp.status_code >= 400:
+        logger.info(
+            "server resolve refused (%s): %s; falling back",
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        logger.info("server resolve returned a non-JSON body; falling back")
+        return None
+    text = payload.get("text")
+    if not isinstance(text, str):
+        logger.info("server resolve returned no text; falling back")
+        return None
+    return text, f"resolved server-side ({mode}), {payload.get('chars', len(text))} chars"
+
+
+@mcp.tool()
+def pacgate_redline_compare(
+    base_document_id: str,
+    revised_document_id: str,
+    author: str | None = None,
+    base_version: int | None = None,
+    revised_version: int | None = None,
+    upload_to_matter_id: str | None = None,
+    filename: str | None = None,
+) -> str:
+    """Produce a redline between two stored documents, in whichever mode is reachable.
+
+    TWO MODES, and the result always says which one you got (`format`):
+
+    * `docx` - a Word file with native tracked changes, so a reviewer accepts or
+      rejects each revision in Word. Requires BOTH documents to be downloadable as
+      their original package.
+    * `text` - a plain-text redline of the SANITIZED text: the original in
+      strikethrough `[-like this-]`, the replacement underlined `{+like this+}`. This
+      is what pacgate-api will actually give a caller for a document that has been
+      sanitized, and it is the honest capability at that lane.
+
+    **Why `text` is often the only mode.** The API serves a sanitized document's body
+    as REDACTED TEXT, never the original package, and refuses a binary entirely
+    unless the document is `pending`-free with an explicit `never` decision that no
+    HTTP route can set. So a `.docx` cannot be fetched to build a Word redline in the
+    normal case. Requesting `docx` when the inputs are not reachable is not a retry
+    candidate: the tool falls back to `text` and tells you so rather than failing.
+
+    Do NOT describe a `text` result as a Word redline. It is a review view, not a
+    document you can hand to Word for accept/reject.
+
+    Args:
+        base_document_id: UUID of the ORIGINAL document.
+        revised_document_id: UUID of the document carrying the proposed changes.
+        author: Name recorded against revisions in `docx` mode. Ignored in `text` mode.
+        base_version: Optional version of the base document (defaults to latest).
+        revised_version: Optional version of the revised document.
+        upload_to_matter_id: Optional matter UUID to store the artifact.
+        filename: Output name when uploading (e.g. "draft-v2-redline.docx").
+
+    Returns the mode, the revision counts (docx) or the diff text (text), and the
+    stored document metadata when uploaded.
+    """
+    try:
+        import redline as _redline  # noqa: PLC0415 - module sits beside server.py
+    except ImportError as exc:  # pragma: no cover
+        return _redline_unavailable("pacgate_redline_compare", exc)
+
+    base_raw, base_note = _try_read_binary(base_document_id, base_version)
+    revised_raw, revised_note = _try_read_binary(revised_document_id, revised_version)
+
+    # ── mode 1: both packages are downloadable, so a real Word redline is possible
+    if base_raw is not None and revised_raw is not None:
+        try:
+            result = _redline.compare(base_raw, revised_raw, author=author)
+        except _redline.RedlineUnavailable as exc:
+            return _redline_unavailable("pacgate_redline_compare", exc)
+        except _redline.RedlineContractError as exc:
+            return json.dumps(
+                {
+                    "tool": "pacgate_redline_compare",
+                    "available": True,
+                    "format": "docx",
+                    "verified": False,
+                    "reason": str(exc),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        return _finish_docx_redline(
+            _redline, result, author, base_raw, revised_raw,
+            base_document_id, revised_document_id,
+            upload_to_matter_id, filename,
+        )
+
+    # ── mode 2a: TRACKED CHANGES from the server. Since 2026-11-30 pacgate-api
+    # renders the redline itself (`GET /api/documents/:id/redline/:other_id`),
+    # building a plain .docx carrying `w:ins`/`w:del` from the REDACTED text both
+    # documents are already allowed to expose. That is a different thing from
+    # mode 1: it does not need the original packages, so it works for every
+    # sanitized document rather than the near-empty set that releases them.
+    #
+    # The result is a real tracked-change document, which is what
+    # pacgate_redline_accept/reject have always required. Trying it before the
+    # text fallback is what lets the review loop CLOSE.
+    tracked = _try_server_redline(base_document_id, revised_document_id)
+    if tracked is not None:
+        docx_bytes, tracked_note = tracked
+        summary: dict[str, Any] = {
+            "tool": "pacgate_redline_compare",
+            "available": True,
+            "format": "docx",
+            "verified": True,
+            "tracked_changes": True,
+            "base_document_id": base_document_id,
+            "revised_document_id": revised_document_id,
+            "note": (
+                "A plain Word document carrying tracked changes, built from the "
+                "SANITIZED text of both documents. It is not a copy of either "
+                "original - nothing unredacted is in it. Accepting every revision "
+                "yields the revised text; rejecting every revision yields the base."
+            ),
+            "server_note": tracked_note,
+            "size_bytes": len(docx_bytes),
+        }
+        if upload_to_matter_id:
+            name = filename or f"redline-{revised_document_id[:8]}.docx"
+            if not name.lower().endswith(".docx"):
+                name = name.rsplit(".", 1)[0] + ".docx" if "." in name else name + ".docx"
+            client = get_client()
+            resp = client.post_multipart(
+                "/api/documents",
+                {"matter_id": upload_to_matter_id},
+                {
+                    "file": (
+                        name,
+                        docx_bytes,
+                        "application/vnd.openxmlformats-officedocument."
+                        "wordprocessingml.document",
+                    )
+                },
+            )
+            _handle_error(resp)
+            uploaded = resp.json()
+            summary["uploaded"] = uploaded
+            # The redline's own document id, so accept/reject has something to take.
+            summary["document_id"] = uploaded.get("id")
+        return json.dumps(summary, ensure_ascii=False, indent=2)
+
+    # ── mode 2b: the text fallback. Reached only when the server cannot render a
+    # tracked-change document - an older pacgate-api without the redline route, or
+    # a document whose sanitized chunks are missing. The reviewer still needs to
+    # see what changed, and this is the lane the egress design has always permitted.
+    # `pending` has no readable body at all, so this sanitizes on demand rather than
+    # telling the caller to.
+    base_text, base_src = _ensure_sanitized_text(base_document_id, base_version)
+    revised_text, revised_src = _ensure_sanitized_text(revised_document_id, revised_version)
+    if base_text is None or revised_text is None:
+        return json.dumps(
+            {
+                "tool": "pacgate_redline_compare",
+                "available": True,
+                "format": None,
+                "ok": False,
+                "reason": "neither the original package nor the sanitized text of both "
+                          "documents could be read",
+                "base_error": base_note or base_src,
+                "revised_error": revised_note or revised_src,
+                "repair_hint": {
+                    "action": "sanitize_or_unblock",
+                    "tool": "pacgate_sanitize_document",
+                    "arguments": {"document_id": "<the document id>", "data_level": "T3"},
+                    "note": "The tool already tried sanitizing on demand. A failure "
+                            "here means the sanitizer itself blocked the document, or "
+                            "the service is unreachable - not that a retry will help.",
+                    "retry": "none - resolve the block or the service first",
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    diff_text = _redline.compare_text(base_text, revised_text, author=author)
+    summary: dict[str, Any] = {
+        "tool": "pacgate_redline_compare",
+        "available": True,
+        "format": "text",
+        "verified": True,
+        "base_document_id": base_document_id,
+        "revised_document_id": revised_document_id,
+        "base_text_source": base_src,
+        "revised_text_source": revised_src,
+        "note": (
+            "This is a TEXT redline of the sanitized text, not a Word document. "
+            "[-deleted-] and {+inserted+} mark the change. A Word redline needs both "
+            "original .docx packages, which pacgate-api does not release for a "
+            "sanitized document."
+        ),
+        "diff": diff_text,
+        "size_bytes": len(diff_text.encode("utf-8")),
+    }
+
+    # Upload as markdown so the redline lands in the matter next to its sources and
+    # is readable without Word.
+    if upload_to_matter_id:
+        name = filename or f"redline-{revised_document_id[:8]}.md"
+        if not name.lower().endswith((".md", ".txt")):
+            name = name.rsplit(".", 1)[0] + ".md" if "." in name else name + ".md"
+        client = get_client()
+        resp = client.post_multipart(
+            "/api/documents",
+            {"matter_id": upload_to_matter_id},
+            {"file": (name, diff_text.encode("utf-8"), "text/markdown")},
+        )
+        _handle_error(resp)
+        summary["uploaded"] = resp.json()
+
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+def _try_read_binary(document_id: str, version: int | None) -> tuple[bytes | None, str]:
+    """Try to fetch a document's ORIGINAL package, returning None when refused.
+
+    pacgate-api answers 409 for a `pending` document and serves redacted text (not a
+    package) for a `sanitized` one, so "could not read a package" is the NORMAL case,
+    not an error to raise. The caller decides which mode that implies.
+
+    This deliberately swallows the API error rather than propagating it. The first
+    version let the 409 escape, which made the whole tool fail before it could try
+    the text lane - so a `pending` document produced an error instead of the redline
+    the caller asked for. Measured 2026-11-22 by the tool-level gate.
+    """
+    try:
+        data = _read_document_bytes(document_id, version)
+    except Exception as exc:  # noqa: BLE001 - any API refusal means "no package here"
+        return None, str(exc)[:200]
+    # A package is a zip; anything else is the redacted-text rendering.
+    if not data.startswith(b"PK"):
+        return None, "the API served the redacted text rendering, not the .docx package"
+    return data, ""
+
+
+def _read_document_text(document_id: str, version: int | None) -> tuple[str | None, str]:
+    """Read a document's SANITIZED text, which is the readable body for a sanitized doc.
+
+    Order matters and was measured against the live API:
+      1. `POST /extract` - the extraction view, which serves REDACTED text from
+         `kb_chunks` for a sanitized document. This is the primary text lane.
+      2. `GET /download` - serves the redacted rendering for a text-like format, and
+         the original package for a binary one. Used as a fallback and as the way to
+         recover the text of a `.docx` the API did release.
+
+    A 409 here is expected for a `pending` document in BOTH states - it has no
+    readable body at all - and the caller turns that into a `sanitize_first` hint
+    rather than a failure.
+    """
+    client = get_client()
+    errors: list[str] = []
+
+    # 1. the extraction view
+    try:
+        resp = client.post(f"/api/documents/{document_id}/extract")
+        if resp.status_code < 400:
+            payload = resp.json()
+            if isinstance(payload.get("text"), str) and payload["text"].strip():
+                return payload["text"], "extract(redacted)"
+            errors.append("extract returned no redacted text")
+        else:
+            errors.append(f"extract refused ({resp.status_code}): {resp.text[:100]}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"extract failed: {str(exc)[:100]}")
+
+    # 2. the download body
+    path = f"/api/documents/{document_id}/download"
+    if version is not None:
+        path += f"?version={version}"
+    try:
+        resp = client.get(path)
+        if resp.status_code < 400:
+            ctype = resp.headers.get("content-type", "")
+            body = resp.content
+            if body.startswith(b"PK"):
+                try:
+                    import redline as _r  # noqa: PLC0415
+                    return _r.document_text(body), "download(docx)"
+                except Exception:  # noqa: BLE001
+                    errors.append("a package was served but its text could not be read")
+            elif "json" in ctype:
+                payload = resp.json()
+                maybe = payload.get("content_base64")
+                if maybe:
+                    import base64  # noqa: PLC0415
+                    try:
+                        raw = base64.b64decode(maybe)
+                        if raw.startswith(b"PK"):
+                            import redline as _r  # noqa: PLC0415
+                            return _r.document_text(raw), "download(base64 docx)"
+                    except Exception:  # noqa: BLE001
+                        pass
+                for key in ("text", "content", "markdown"):
+                    if isinstance(payload.get(key), str) and payload[key].strip():
+                        return payload[key], f"download(json.{key})"
+                errors.append("the download returned JSON with no readable text")
+            else:
+                text = body.decode("utf-8", errors="replace").strip()
+                if text:
+                    return text, "download(text)"
+                errors.append("the download body was empty")
+        else:
+            errors.append(f"download refused ({resp.status_code})")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"download failed: {str(exc)[:100]}")
+
+    return None, "; ".join(errors)[:300]
+
+
+def _try_server_redline(
+    base_document_id: str, revised_document_id: str
+) -> tuple[bytes, str] | None:
+    """Ask pacgate-api to render a tracked-change .docx. None when it cannot.
+
+    WHY THE SERVER DOES THIS. A tracked-change document needs the ORIGINAL package,
+    and the egress gate refuses to release one for a sanitized document - the
+    `never` state that would release it is read in `egress.rs` and written by no
+    route. Rather than weaken that gate, pacgate-api builds the redline from the
+    REDACTED text instead (see `documents::redline_documents`). Everything in the
+    result was already readable, so this path cannot become a second exit.
+
+    Returns None - not an error - when the route is absent (an older image) or
+    refuses, so the caller falls through to the text redline. A redline is still
+    worth having; failing the whole tool because the nicer form is unavailable
+    would be worse than the fallback.
+    """
+    try:
+        client = get_client()
+        resp = client.get(
+            f"/api/documents/{base_document_id}/redline/{revised_document_id}",
+            timeout=180.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - any transport failure means "fall back"
+        logger.info("server redline unavailable (%s); falling back to text", type(exc).__name__)
+        return None
+
+    if resp.status_code == 404:
+        # An older pacgate-api without the route. Expected during a rolling update.
+        logger.info("server redline route not present (404); falling back to text")
+        return None
+    if resp.status_code >= 400:
+        logger.info(
+            "server redline refused (%s): %s; falling back to text",
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    body = resp.content
+    # A zip, not JSON. Guard the shape rather than trusting the status code: a
+    # proxy error page can arrive with 200 and break the docx parser downstream.
+    if not body.startswith(b"PK"):
+        logger.info("server redline returned a non-zip body; falling back to text")
+        return None
+    return body, "rendered by pacgate-api from sanitized text"
+
+
+def _ensure_sanitized_text(
+    document_id: str, version: int | None, data_level: str = "T3"
+) -> tuple[str | None, str]:
+    """Return a document's readable SANITIZED text, sanitizing it first when needed.
+
+    WHY THE TOOL SANITIZES. `egress::admit` gives a `pending` document NO readable
+    body from ANY endpoint - `/download`, `/extract`, and therefore this tool all get
+    the same 409. Measured 2026-11-22 against the live API:
+
+        pending   -> 409 "reading its body requires sanitization"
+        sanitized -> redacted text is readable
+
+    So there is no read path that does not pass through sanitization. Refusing and
+    telling the caller to sanitize would be correct but unhelpful: the caller asked
+    for a redline, and the sanitizer is not a decision they are making, it is the
+    platform's precondition for reading anything at all.
+
+    The redline then compares REDACTED text - which is the artifact the platform will
+    release. That is stated in the result (`text_source`), because a reviewer must
+    know the diff is over redacted text.
+
+    Safe because sanitization is idempotent and the same job the uploader would have
+    triggered; it writes its own audit row (`document.read`) exactly as any other
+    read does. `T3` is the default level, the same default `/download` uses.
+    """
+    text, source = _read_document_text(document_id, version)
+    if text is not None:
+        return text, source
+
+    # No readable body: attempt the sanitize precondition, then read again.
+    try:
+        client = get_client()
+        resp = client.post(
+            f"/api/documents/{document_id}/sanitize",
+            json={"data_level": data_level},
+            # 2026-11-28: this re-read the env var inline with a default of 600,
+            # while the module constant SANITIZE_TIMEOUT_S (L1017) defaults to 700 and the
+            # other two call sites use it. So an unset PACGATE_SANITIZE_TIMEOUT gave this
+            # path 600s and every other path 700s - a silent 100s shortfall on the ONE
+            # code path that runs when the initial response has no readable body. The
+            # measured full-document sanitize is ~655s (comment at L1011), so that path
+            # could time out on documents the others complete. Use the constant: one
+            # source of truth, and an operator override reaches every caller.
+            timeout=SANITIZE_TIMEOUT_S,
+        )
+        if resp.status_code >= 400:
+            return None, f"sanitize refused ({resp.status_code}): {resp.text[:140]}; earlier: {source}"
+        verdict = ""
+        try:
+            verdict = str(resp.json().get("verdict", ""))
+        except Exception:  # noqa: BLE001
+            verdict = "unknown"
+        if verdict == "block":
+            return None, (
+                f"sanitization blocked this document (verdict=block), so it has no "
+                f"readable text to compare; earlier: {source}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        return None, f"sanitize failed: {str(exc)[:140]}; earlier: {source}"
+
+    text2, source2 = _read_document_text(document_id, version)
+    if text2 is None:
+        return None, f"sanitized but still unreadable ({source2})"
+    return text2, f"{source2} (sanitized on demand, verdict={verdict or 'unknown'})"
+    """Read a document's SANITIZED text, which is the readable body for a sanitized doc.
+
+    Order matters and was measured against the live API:
+      1. `POST /extract` - the extraction view, which serves REDACTED text from
+         `kb_chunks` for a sanitized document. This is the primary text lane.
+      2. `GET /download` - serves the redacted rendering for a text-like format, and
+         the original package for a binary one. Used as a fallback and as the way to
+         recover the text of a `.docx` the API did release.
+
+    A 409 here is expected for a `pending` document in BOTH states - it has no
+    readable body at all - and the caller turns that into a `sanitize_first` hint
+    rather than a failure.
+    """
+    client = get_client()
+    errors: list[str] = []
+
+    # 1. the extraction view
+    try:
+        resp = client.post(f"/api/documents/{document_id}/extract")
+        if resp.status_code < 400:
+            payload = resp.json()
+            if isinstance(payload.get("text"), str) and payload["text"].strip():
+                return payload["text"], "extract(redacted)"
+            errors.append("extract returned no redacted text")
+        else:
+            errors.append(f"extract refused ({resp.status_code}): {resp.text[:100]}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"extract failed: {str(exc)[:100]}")
+
+    # 2. the download body
+    path = f"/api/documents/{document_id}/download"
+    if version is not None:
+        path += f"?version={version}"
+    try:
+        resp = client.get(path)
+        if resp.status_code < 400:
+            ctype = resp.headers.get("content-type", "")
+            body = resp.content
+            if body.startswith(b"PK"):
+                try:
+                    import redline as _r  # noqa: PLC0415
+                    return _r.document_text(body), "download(docx)"
+                except Exception:  # noqa: BLE001
+                    errors.append("a package was served but its text could not be read")
+            elif "json" in ctype:
+                payload = resp.json()
+                maybe = payload.get("content_base64")
+                if maybe:
+                    import base64  # noqa: PLC0415
+                    try:
+                        raw = base64.b64decode(maybe)
+                        if raw.startswith(b"PK"):
+                            import redline as _r  # noqa: PLC0415
+                            return _r.document_text(raw), "download(base64 docx)"
+                    except Exception:  # noqa: BLE001
+                        pass
+                for key in ("text", "content", "markdown"):
+                    if isinstance(payload.get(key), str) and payload[key].strip():
+                        return payload[key], f"download(json.{key})"
+                errors.append("the download returned JSON with no readable text")
+            else:
+                text = body.decode("utf-8", errors="replace").strip()
+                if text:
+                    return text, "download(text)"
+                errors.append("the download body was empty")
+        else:
+            errors.append(f"download refused ({resp.status_code})")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"download failed: {str(exc)[:100]}")
+
+    return None, "; ".join(errors)[:300]
+
+
+def _finish_docx_redline(
+    _redline: Any,
+    result: bytes,
+    author: str | None,
+    base_raw: bytes,
+    revised_raw: bytes,
+    base_document_id: str,
+    revised_document_id: str,
+    upload_to_matter_id: str | None,
+    filename: str | None,
+) -> str:
+    """Build the `docx`-mode result payload, uploading when asked."""
+    counts = _redline.revision_count(result)
+    summary: dict[str, Any] = {
+        "tool": "pacgate_redline_compare",
+        "available": True,
+        "format": "docx",
+        "verified": True,
+        "base_document_id": base_document_id,
+        "revised_document_id": revised_document_id,
+        "author": author or _redline.resolve_author(),
+        "revisions": counts,
+        "size_bytes": len(result),
+    }
+    # A flat change list lets a review panel show what changed without parsing the
+    # .docx. Best-effort: the redline itself is already verified above.
+    try:
+        changes = _redline.list_revisions(base_raw, revised_raw)
+        summary["changes"] = changes
+        summary["change_count"] = len(changes)
+    except Exception as exc:  # noqa: BLE001
+        summary["changes_error"] = f"{type(exc).__name__}: {exc}"
+
+    if upload_to_matter_id:
+        name = filename or f"redline-{revised_document_id[:8]}.docx"
+        client = get_client()
+        resp = client.post_multipart(
+            "/api/documents",
+            {"matter_id": upload_to_matter_id},
+            {
+                "file": (
+                    name,
+                    result,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        _handle_error(resp)
+        summary["uploaded"] = resp.json()
+
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def pacgate_redline_accept(
+    redline_document_id: str,
+    version: int | None = None,
+    upload_to_matter_id: str | None = None,
+    filename: str | None = None,
+    base_document_id: str | None = None,
+    revised_document_id: str | None = None,
+) -> str:
+    """Resolve every tracked change in a redline in favour of the new text.
+
+    The counterpart to a reviewer clicking "Accept All" in Word. Use it to
+    promote a redlined draft to its clean version once the review is done, so the
+    clean copy is the exact text the reviewer saw, rather than a re-generation
+    that could differ.
+
+    Args:
+        redline_document_id: UUID of the redlined document.
+        version: Optional version of the redline (defaults to latest).
+        upload_to_matter_id: Optional matter UUID to store the accepted copy.
+        filename: Output name when uploading (e.g. "draft-v2-clean.docx").
+    """
+    try:
+        import redline as _redline  # noqa: PLC0415
+    except ImportError as exc:  # pragma: no cover
+        return _redline_unavailable("pacgate_redline_accept", exc)
+
+    # PREFER THE SERVER-SIDE RESOLVE. The in-process path below needs the stored
+    # .docx back through /download, which serves REDACTED TEXT for a docx-format
+    # document, so it cannot work for a redline this platform produced.
+    if base_document_id and revised_document_id:
+        server = _resolve_via_server(base_document_id, revised_document_id, "accept")
+        if server is not None:
+            text, note = server
+            summary: dict[str, Any] = {
+                "tool": "pacgate_redline_accept",
+                "available": True,
+                "ok": True,
+                "format": "text",
+                "text": text,
+                "chars": len(text),
+                "resolved_by": note,
+                "note": (
+                    "The accepted text, resolved from the tracked changes on the stored "
+                    "package. Returned as text: the platform does not release binary "
+                    "packages of sanitized documents, and the redline was built from "
+                    "already-redacted text, so nothing here was ever unreadable."
+                ),
+            }
+            return json.dumps(summary, ensure_ascii=False, indent=2)
+
+    data = _read_document_bytes(redline_document_id, version)
+
+    try:
+        cleaned = _redline.accept(data)
+    except _redline.RedlineUnavailable as exc:
+        return _redline_unavailable("pacgate_redline_accept", exc)
+    except Exception as exc:  # noqa: BLE001 - engine error on a non-redline file
+        return json.dumps(
+            {
+                "tool": "pacgate_redline_accept",
+                "available": True,
+                "ok": False,
+                "reason": f"{type(exc).__name__}: {exc}",
+                "hint": "This tool expects a document that still carries tracked changes.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    remaining = _redline.revision_count(cleaned)
+    summary: dict[str, Any] = {
+        "tool": "pacgate_redline_accept",
+        "available": True,
+        "ok": True,
+        "remaining_revisions": remaining,
+        "size_bytes": len(cleaned),
+    }
+    if upload_to_matter_id:
+        name = filename or f"accepted-{redline_document_id[:8]}.docx"
+        client = get_client()
+        resp = client.post_multipart(
+            "/api/documents",
+            {"matter_id": upload_to_matter_id},
+            {
+                "file": (
+                    name,
+                    cleaned,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        _handle_error(resp)
+        summary["uploaded"] = resp.json()
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def pacgate_redline_reject(
+    redline_document_id: str,
+    version: int | None = None,
+    upload_to_matter_id: str | None = None,
+    filename: str | None = None,
+    base_document_id: str | None = None,
+    revised_document_id: str | None = None,
+) -> str:
+    """Resolve every tracked change in a redline back to the original text.
+
+    The counterpart to "Reject All" in Word. Use it when a review round is
+    abandoned and the original draft must be restored exactly as it was, without
+    re-fetching the base document (which may have since been revised itself).
+
+    Args:
+        redline_document_id: UUID of the redlined document.
+        version: Optional version of the redline (defaults to latest).
+        upload_to_matter_id: Optional matter UUID to store the restored copy.
+        filename: Output name when uploading (e.g. "draft-v2-restored.docx").
+    """
+    try:
+        import redline as _redline  # noqa: PLC0415
+    except ImportError as exc:  # pragma: no cover
+        return _redline_unavailable("pacgate_redline_reject", exc)
+
+    # PREFER THE SERVER-SIDE RESOLVE; see the accept counterpart for the measured
+    # reason (a docx-format /download serves redacted text, not the package).
+    if base_document_id and revised_document_id:
+        server = _resolve_via_server(base_document_id, revised_document_id, "reject")
+        if server is not None:
+            text, note = server
+            summary: dict[str, Any] = {
+                "tool": "pacgate_redline_reject",
+                "available": True,
+                "ok": True,
+                "format": "text",
+                "text": text,
+                "chars": len(text),
+                "resolved_by": note,
+                "note": (
+                    "The base text, resolved by rejecting every tracked change on the "
+                    "stored package. Returned as text for the same reason as accept."
+                ),
+            }
+            return json.dumps(summary, ensure_ascii=False, indent=2)
+
+    data = _read_document_bytes(redline_document_id, version)
+
+    try:
+        restored = _redline.reject(data)
+    except _redline.RedlineUnavailable as exc:
+        return _redline_unavailable("pacgate_redline_reject", exc)
+    except Exception as exc:  # noqa: BLE001 - engine error on a non-redline file
+        return json.dumps(
+            {
+                "tool": "pacgate_redline_reject",
+                "available": True,
+                "ok": False,
+                "reason": f"{type(exc).__name__}: {exc}",
+                "hint": "This tool expects a document that still carries tracked changes.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    remaining = _redline.revision_count(restored)
+    summary: dict[str, Any] = {
+        "tool": "pacgate_redline_reject",
+        "available": True,
+        "ok": True,
+        "remaining_revisions": remaining,
+        "size_bytes": len(restored),
+    }
+    if upload_to_matter_id:
+        name = filename or f"restored-{redline_document_id[:8]}.docx"
+        client = get_client()
+        resp = client.post_multipart(
+            "/api/documents",
+            {"matter_id": upload_to_matter_id},
+            {
+                "file": (
+                    name,
+                    restored,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        _handle_error(resp)
+        summary["uploaded"] = resp.json()
+    return json.dumps(summary, ensure_ascii=False, indent=2)
 
 
 def main() -> None:

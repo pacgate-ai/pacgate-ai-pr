@@ -62,12 +62,17 @@ param(
     [string]$PacgateApi = 'http://localhost:8089/pacgate',
     [string]$OpenViking = 'http://localhost:1933',
     [string]$DeerFlow   = 'http://localhost:3000',
-    [string]$QmCore     = 'http://localhost:8180',
+    [string]$QmCore     = '',
     [switch]$VerboseEdges
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'lib/QmEndpoint.ps1')
+# Derived, not literal. The default here was the retired portal port 8180; after the
+# qm 0.1.18 migration the E5/E6/E7 lanes probed a service that no longer exists and
+# were reported as unreachable. See scripts/lib/QmEndpoint.ps1.
+$QmCore = Get-QmEndpoint -RepoRoot $repoRoot -QmUrl $QmCore
 
 $script:failures = 0
 $script:passed   = 0
@@ -159,7 +164,12 @@ $pacEnv = Read-EnvFile (Join-Path $repoRoot 'deploy/client-bundle/.env')
 $qmEnv  = Read-EnvFile (Join-Path $repoRoot 'deploy/client-bundle/qm-pacgate/.env')
 $email  = if ($pacEnv.ContainsKey('PACGATE_API_EMAIL')) { $pacEnv['PACGATE_API_EMAIL'] } else { '' }
 $apiPw  = if ($pacEnv.ContainsKey('PACGATE_API_PASSWORD')) { $pacEnv['PACGATE_API_PASSWORD'] } else { '' }
-$ovKey  = if ($pacEnv.ContainsKey('OPENVIKING_API_KEY')) { $pacEnv['OPENVIKING_API_KEY'] } else { '' }
+# OpenViking 0.5.x: /mcp requires the account-scoped SERVICE key; the root key is
+# rejected with -32001. Prefer the service key, fall back to the app/root key used
+# by 0.4.x installs so this gate still works on an un-upgraded stack.
+$ovKey = if ($pacEnv.ContainsKey('OPENVIKING_SERVICE_KEY') -and $pacEnv['OPENVIKING_SERVICE_KEY']) { $pacEnv['OPENVIKING_SERVICE_KEY'] }
+         elseif ($pacEnv.ContainsKey('OPENVIKING_API_KEY')) { $pacEnv['OPENVIKING_API_KEY'] }
+         else { '' }
 
 # ---------------------------------------------------------------------------
 # E1. pacgate-api - reachable and can issue a token.

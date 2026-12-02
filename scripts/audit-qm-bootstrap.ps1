@@ -114,7 +114,8 @@ else {
         # Say why it matters, where we can tell.
         $why = switch ($v) {
             'POSTGRES_PASSWORD' { 'qm Postgres password; compose substitutes an EMPTY string if unset' }
-            'OPENVIKING_ROOT_API_KEY' { 'sandbox ov-* tools: /mcp authenticates with the ROOT key; the app key returns 401' }
+            'OPENVIKING_ROOT_API_KEY' { 'admin/tenant API only - OpenViking 0.5.x refuses it on data APIs with 403' }
+            'OPENVIKING_SERVICE_KEY' { 'sandbox ov-* tools: /mcp data access requires the SERVICE key, not ROOT' }
             'OPENVIKING_API_KEY' { 'sandbox OpenViking access' }
             'AUTH_ALLOWED_EMAILS' { 'auth/portal allow-list - without it, who may sign in is undefined' }
             'FIRECRAWL_API_KEY' { 'firecrawl-qm sandbox tool' }
@@ -153,6 +154,222 @@ if ($resolvesSource -and $doesCopy -and $excludesEnv -and $refusesMissing) {
 }
 Write-Output ''
 
+# ---------------------------------------------------------------------------
+# 3b. Can the qm sandbox actually provision?
+#
+# This section exists because the sandbox was dead for MONTHS and nothing said
+# so. The failure mode is invisible from outside: core logs one swallowed line
+# and carries on serving, so the qm stack looks healthy with `core` and `pg` up
+# while every exec tool behind it is unavailable. `docker ps -a` showed a single
+# `qm-sbx-sandbox-*` container that had exited 255 four days earlier.
+#
+# The launcher's preflight (local-sandbox.ts) requires THREE things before it
+# will provision, and all three are cheap to assert statically:
+#   a) SANDBOX_BACKEND=local, or qm is pointed at a hosted backend and none of
+#      this applies;
+#   b) net.ipv4.ip_forward=0 in core. With the local backend, core JOINS the
+#      sandbox's private network, putting it on two networks at once. Forwarding
+#      would make core a router between the sandbox and `qm-pacgate`, so
+#      untrusted sandbox code could reach pg;
+#   c) the sandbox image the config pins exists.
+#
+# (b) is the one that was missing, and it must live in compose: /proc/sys is
+# read-only inside the container and `docker exec sysctl -w` does not survive a
+# recreate. Asserting it here means a future edit that drops the `sysctls:` block
+# fails this gate instead of silently disabling every sandbox tool.
+Write-Output '=== 3b. Can the qm sandbox provision? ==='
+$qmComposeText = Get-Content 'deploy/qm-pacgate/compose.qm.yaml' -Raw
+$coreSysctlBlock = [regex]::Match($qmComposeText, '(?ms)^  core:\s*$(.*?)(?=^  [a-z][a-z0-9-]*:\s*$)')
+$coreText = if ($coreSysctlBlock.Success) { $coreSysctlBlock.Groups[1].Value } else { '' }
+
+$sandboxLocal = $coreText -match 'SANDBOX_BACKEND:\s*local'
+Assert-True ($coreText -ne '') 'compose.qm.yaml declares a core service this check can read'
+
+if ($sandboxLocal) {
+    $setsForwarding = ($coreText -match 'sysctls:') -and
+        ($coreText -match '(?m)^\s+net\.ipv4\.ip_forward:\s*["'']?0["'']?\s*$')
+    Assert-True $setsForwarding 'core pins net.ipv4.ip_forward=0 so the sandbox may provision' `
+        ('SANDBOX_BACKEND is local, but the core service has no net.ipv4.ip_forward=0 sysctl. The sandbox ' +
+         'launcher refuses to provision without it and the error is swallowed, so the qm stack looks ' +
+         'healthy while every exec tool is unavailable. /proc/sys is read-only in the container, so this ' +
+         'MUST be a compose sysctl.')
+
+    # The image the launcher boots. Machine-local tag, built from sandbox-local/.
+    $sandboxImage = [regex]::Match($coreText, 'LOCAL_SANDBOX_IMAGE:\s*\$\{[^}]*:-([^}]+)\}')
+    if ($sandboxImage.Success) {
+        $imgTag = $sandboxImage.Groups[1].Value.Trim()
+        $hasCtx = Test-Path 'deploy/qm-pacgate/sandbox-local/Dockerfile'
+        Assert-True $hasCtx "the sandbox image ($imgTag) has a build context in this repo" `
+            'deploy/qm-pacgate/sandbox-local/Dockerfile is missing, so the image cannot be rebuilt'
+
+        # THE IMAGE MUST ALSO EXIST. A build context proves the image CAN be built;
+        # it says nothing about whether it IS. Measured 2026-11-29: the context was
+        # present, the image had been removed (docker prune, or an earlier session
+        # that deleted it), and nothing noticed. Core logged the failure only when a
+        # turn happened to ask for a sandbox:
+        #
+        #   [sandbox] resource <uuid> failed: local sandbox image
+        #   qm-pacgate-sandbox-local:latest not found - run `npm run sandbox:local:build`
+        #
+        # Because provisioning is lazy, a stack with no sandbox image looks perfectly
+        # healthy until the first exec tool is used, and then every qm agent turn that
+        # touches Pacgate fails. This is the same "silently unavailable capability"
+        # shape as 3b, one layer further out: 3b asks whether the sandbox MAY start,
+        # this asks whether it still CAN.
+        #
+        # Docker's own `image inspect` is the authority, so this works whichever
+        # engine the host uses.
+        $imgState = & docker image inspect --format '{{.Id}}' $imgTag 2>&1
+        $imgExists = ($LASTEXITCODE -eq 0) -and ($imgState -match '^sha256:')
+        Assert-True $imgExists "the sandbox image ($imgTag) is present on this machine" `
+            ("'$imgTag' is not in the local image store. SANDBOX_BACKEND=local hard-fails " +
+             'preflight without it, so every qm tool that runs inside a sandbox will fail. ' +
+             'Rebuild it: cd deploy/client-bundle/qm-pacgate; docker buildx build ' +
+             "--platform linux/amd64 --provenance=false --load -t $imgTag sandbox-local")
+    }
+}
+else {
+    Write-Host '  [skip] SANDBOX_BACKEND is not local - the ip_forward rule does not apply' -ForegroundColor DarkGray
+}
+Write-Output ''
+
+# ---------------------------------------------------------------------------
+# 3c. Do the sandbox's own tools receive credentials?
+#
+# Provisioning succeeding is not the same as the tools inside working. Those are
+# two separate wiring problems and the second was broken while the first passed:
+# the sandbox comes up, `pacgate-qm` is on PATH, and every call fails with
+# "PACGATE_API_URL is required" because nothing ever put the variable in the
+# container.
+#
+# WHY IT REGRESSED. The retired 0.1.4 patch (patch/local-sandbox.ts) forwarded
+# each FLY_RESIDENT_ENV_* from core's own environment into `docker run` with -e.
+# Upstream 0.1.18 made that patch unnecessary - QM_CORE_CONTAINER replaced it -
+# and it was deleted along with the `sandbox` config block. Upstream 0.1.18 does
+# NOT read FLY_RESIDENT_ENV_*, and the docker run it builds passes no -e at all:
+#   "run","-d","--name",... ,"--cap-drop=CAP_NET_RAW",... ,chosen ?? image
+# So the compose variables below are inert, and a sandbox gets no credentials.
+#
+# This asserts the two things that ARE statically knowable: the credential
+# variables still exist in compose (removing them removes the only record of
+# what the sandbox needs), and the OpenViking one carries the SERVICE key.
+#
+# The ROOT key is NOT a substitute. OpenViking 0.5.x answers it with HTTP 403 on
+# every data API ("ROOT API keys cannot access tenant-scoped data APIs in
+# api_key mode"). Measured 2026-11-29 from both core and a sandbox: ROOT -> 403,
+# OPENVIKING_SERVICE_KEY -> 200. Feeding ROOT here made every ov-* sandbox call
+# fail while deer-flow's recall lane - which already sends the service key -
+# kept working, so one healthy lane hid the broken one.
+Write-Output '=== 3c. Do the sandbox tools receive credentials? ==='
+$sandboxVars = @(
+    'FLY_RESIDENT_ENV_PACGATE_API_URL',
+    'FLY_RESIDENT_ENV_PACGATE_API_EMAIL',
+    'FLY_RESIDENT_ENV_PACGATE_API_PASSWORD',
+    'FLY_RESIDENT_ENV_OPENVIKING_URL',
+    'FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY',
+    'FLY_RESIDENT_ENV_FIRECRAWL_API_KEY'
+)
+foreach ($v in $sandboxVars) {
+    Assert-True ($qmComposeText -match [regex]::Escape($v)) "compose still declares $v" `
+        'The sandbox tools read these names. Deleting one removes the only record of what a sandbox needs.'
+}
+
+# Declaring the variables is NOT enough: upstream 0.1.18 reads none of them, and its
+# `docker run` passes no -e flags. A reader must be mounted or the values never reach the
+# container. This is the half that was missing and made the whole lane dead.
+$patchMount = $qmComposeText -match '\./patch/local-sandbox\.ts:/app/src/sandbox/local-sandbox\.ts'
+Assert-True $patchMount 'compose mounts patch/local-sandbox.ts over the upstream sandbox module' `
+    ('Upstream 0.1.18 has NO reader for FLY_RESIDENT_ENV_* and its docker run passes no -e. ' +
+     'Without this mount a sandbox is created with no credentials and every pacgate-qm call ' +
+     'fails "PACGATE_API_URL is required" while the stack looks healthy.')
+
+$patchFile = 'deploy/qm-pacgate/patch/local-sandbox.ts'
+Assert-True (Test-Path $patchFile) 'the sandbox credential patch exists' `
+    'The mount above points at a file that must exist, or Docker creates an empty directory in its place.'
+if (Test-Path $patchFile) {
+    $patchText = Get-Content $patchFile -Raw
+    Assert-True ($patchText -match 'FLY_RESIDENT_ENV_') 'the patch reads FLY_RESIDENT_ENV_* from the core environment' `
+        ('The patch must forward the prefix into the sandbox handle. If this block is lost - e.g. ' +
+         'by regenerating the file from a newer core image without re-applying it - the lane goes dead again silently.')
+    Assert-True ($patchText -match 'provOpts\?\.env') 'the patch still honours a turn-supplied env over the deployment default'
+}
+
+$ovSandboxKey = [regex]::Match($qmComposeText, '(?m)^\s+FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY:\s*(.+)$')
+Assert-True $ovSandboxKey.Success 'the sandbox OpenViking key line is present and readable'
+if ($ovSandboxKey.Success) {
+    $ovKeySrc = $ovSandboxKey.Groups[1].Value.Trim()
+    Assert-True ($ovKeySrc -match 'OPENVIKING_SERVICE_KEY') `
+        ('the sandbox OpenViking key resolves to OPENVIKING_SERVICE_KEY, not the ROOT key ' +
+         "(found: $ovKeySrc)") `
+        ('OpenViking 0.5.x refuses ROOT keys on data APIs with 403. A deployment with only the root key ' +
+         'looks configured and fails every ov-* call from a sandbox.')
+}
+
+# The SERVICE key must actually reach the qm .env, or compose substitutes "".
+$setupQmText = Get-Content 'deploy/client-bundle/setup-qm.ps1' -Raw
+Assert-True ($setupQmText -match '(?m)^\s*OPENVIKING_SERVICE_KEY=\$ovService') `
+    'setup-qm.ps1 writes OPENVIKING_SERVICE_KEY into the qm .env' `
+    'compose substitutes an empty string for an unset ${VAR}, so the key above would silently be blank.'
+
+# 3d. The sandbox VIEWER must not pollute the installer's container count.
+#
+# A sandbox carries no compose label, so `docker compose ps` can never show one and
+# an operator reading this stack sees only core + pg - reported as "the sandbox is
+# missing" on 2026-11-29 while a sandbox was running. `sandbox-view` makes them
+# visible without putting untrusted code on the qm network.
+#
+# It must stay OUT of the `qm-pacgate-` name prefix, because install.ps1 derives the
+# expected container count by filtering that name; a viewer inside the prefix would
+# inflate the count and mask a core or pg that failed to start. The name
+# `qm-pacgate-sandbox-view` was tried first and did exactly that.
+Write-Output '=== 3d. Sandbox visibility without widening the trust boundary ==='
+Assert-True ($qmComposeText -match '(?m)^\s+sandbox-view:') `
+    'compose declares a sandbox-view service' `
+    'Without it, a running sandbox is invisible in `docker compose ps` and reads as a missing service.'
+$viewBlock = [regex]::Match($qmComposeText, '(?ms)^\s+sandbox-view:(.*?)(?=^\s{2}[a-z][a-z0-9-]*:\s*$)')
+Assert-True $viewBlock.Success 'the sandbox-view block is readable'
+if ($viewBlock.Success) {
+    $vb = $viewBlock.Groups[1].Value
+    Assert-True ($vb -notmatch 'container_name:\s*qm-pacgate-') `
+        'the viewer is NOT named into the qm-pacgate- prefix' `
+        ('install.ps1 counts `docker ps --filter name=qm-pacgate-` to decide whether qm is up. ' +
+         'A viewer inside that prefix inflates the count and can mask a dead core or pg.')
+    Assert-True ($vb -match '--filter\s+label=qm\.sandbox=1') `
+        'the viewer lists sandboxes by the qm.sandbox=1 label' `
+        'The label is the ONLY membership test - the name and the compose project both exclude a sandbox.'
+    Assert-True ($vb -match 'profiles:') `
+        'the viewer is profile-gated, so a default `up` does not add it' `
+        'It is a convenience view, not part of the qm runtime contract.'
+}
+
+# The installer DERIVES its expected container count from this compose file, and
+# for a while that count included profile-gated services. Measured 2026-11-30: it
+# derived 3 while 2 containers were up, so a healthy machine printed
+# "NOT running (2 of 3 containers up)" and "[OK] qm is already running" could
+# never print. The prefix check above could not catch it - the viewer stayed out
+# of the `qm-pacgate-` name prefix, which is what that check asserts; the count
+# was inflated by the profile rule, not the name.
+#
+# So assert the COUNT itself, by running the installer's own block rather than
+# reimplementing it: a test that paraphrases the code under test agrees with its
+# own bugs.
+$installerText = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/install.ps1') -Raw
+$countBlock = [regex]::Match($installerText, '(?s)\$qmComposeForCount = Join-Path \$qmDir .compose\.qm\.yaml.*?\} else \{ 0 \}')
+Assert-True $countBlock.Success 'the installer''s expected-count block is extractable' `
+    'If the block is renamed this check silently stops covering it, so the extraction itself is asserted.'
+if ($countBlock.Success) {
+    $qmDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/qm-pacgate'
+    # The block ASSIGNS $qmExpected, so read the variable afterwards rather than
+    # the expression's return value (which is the `if` result, not the count).
+    $qmExpected = -1
+    try { Invoke-Expression $countBlock.Value } catch { $qmExpected = -1 }
+    Assert-True ($qmExpected -eq 2) `
+        "the derived expected count is 2 (services a default 'up' starts), got $qmExpected" `
+        ('Counting a profile-gated service makes a healthy machine report NOT running. ' +
+         'Current services that start by default: core, pg.')
+}
+Write-Output ''
+
 # 4. Host-port coupling: does the main stack still publish what qm expects?
 #
 # R1 in deploy/qm-pacgate/INTEGRATION-MAP.md. qm does NOT join the client-bundle
@@ -179,8 +396,15 @@ foreach ($m in [regex]::Matches($prodCode, '(?m)^\s*-\s*"(?<host>\d+):(?<cont>\d
 }
 
 # Host ports qm REACHES the main stack on, from host.docker.internal:<port>.
+#
+# Scanned across BOTH deployment surfaces, not just the config. In 0.1.18 the `sandbox`
+# config block was retired, so the sandbox tool environment moved to compose's
+# FLY_RESIDENT_ENV_* variables. Reading only qm.config.jsonc then reports the coupling as
+# "removed" when it merely moved - which is what this gate did the moment the pin moved to
+# 0.1.18. Either surface is a legitimate home; the assertion is that the coupling EXISTS,
+# not where it is written.
 $qmReaches = @()
-foreach ($m in [regex]::Matches($cfgCode, 'host\.docker\.internal:(?<p>\d+)')) {
+foreach ($m in [regex]::Matches($allRaw, 'host\.docker\.internal:(?<p>\d+)')) {
     $qmReaches += $m.Groups['p'].Value
 }
 $qmReaches = @($qmReaches | Select-Object -Unique | Sort-Object)

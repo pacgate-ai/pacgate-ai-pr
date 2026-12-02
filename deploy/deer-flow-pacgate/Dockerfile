@@ -2,7 +2,7 @@
 # Layers the pacgate_deerflow_adapter on top of deer-flow's published backend image.
 # Never forks deer-flow source — the adapter is pip-installed on top.
 
-FROM ghcr.io/bytedance/deer-flow-backend@sha256:e7c503a803c99a039e08da61359932877a9e0d0196799429698244117338af13
+FROM ghcr.io/bytedance/deer-flow-backend@sha256:5a0c01ae939e4c8b0213b8df4f3fe712ce0663c3fbaf7d83c929274b2e9dfa60
 
 # Copy the adapter package
 COPY pacgate-adapters/python/pacgate_deerflow_adapter /app/adapters/pacgate_deerflow_adapter
@@ -10,6 +10,14 @@ COPY pacgate-adapters/python/pacgate_deerflow_adapter /app/adapters/pacgate_deer
 # Install the adapter package globally and also expose the copied source tree on
 # PYTHONPATH, because DeerFlow itself runs from /app/backend via `uv run --no-sync`.
 RUN pip install --no-cache-dir /app/adapters/pacgate_deerflow_adapter
+
+# Pacgate 2026-11-24: bake the memory-extraction prompt fork. The baked config
+# points memory.backend_config.prompts_dir at /app/prompts/memory. The directory
+# holds a fork of upstream's memory_update.chat.yaml with the conversation block
+# moved ahead of the volatile <current_memory> block (llama.cpp prefix cache),
+# plus verbatim copies of the other three templates, which prompts_dir resolves
+# all-or-nothing. Compose lanes bind-mount the same directory over this copy.
+COPY deploy/client-bundle/memory-prompts /app/prompts/memory
 
 # Pacgate: bake the document-conversion CLI so the agent's sandbox bash tool can
 # convert generated markdown to docx/pdf/html/txt (the MD->docx/pdf direction).
@@ -33,44 +41,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # absolute path is blocked by the sandbox path-validation allowlist. Symlinking
 # it into /usr/local/bin (on PATH + in the allowlist) lets the agent run
 # `markitdown <file>` directly for PDF/DOCX/PPTX/XLSX -> MD on demand.
-# Pacgate 2026-10-27: bake the windowed loop-detection middleware into the image.
-# At the pinned v2.0.0 base, Layer 2 kept a MONOTONIC same-tool counter cleared
-# only by reset() (which the gateway never calls), so a productive document run
-# was force-stopped mid-work at 50 bash calls ("[FORCED STOP] Tool bash called 50
-# times", thread 6cc8dfae, 92 calls / 71 bash / 55 distinct commands). The file
-# backports upstream e492bb1c (#4072) + 4746a257 (#4295).
-#
-# BAKED rather than only bind-mounted so the standalone image - and any lane that
-# forgets the mount - still has the fix. The client compose lanes ALSO mount it,
-# which is intentional: the mount is what lets the fix ship without an image
-# rebuild, and both point at the same file, so they cannot diverge. REMOVE BOTH at
-# the 2.1.0 rebase - but NOT because v2.1.0 carries these commits (measured
-# 2026-10-27: it does not; it keys its counters per run instead). Remove it because
-# v2.1.0 has an equivalent-or-stronger fix of its own. The loop_detection CONFIG
-# block is KEPT at the rebase - its keys are unchanged at v2.1.0.
-COPY deploy/client-bundle/patches/deer-flow-loop-detection.py /app/backend/packages/harness/deerflow/agents/middlewares/loop_detection_middleware.py
-
-# Pacgate 2026-10-28: clamp the lead-agent recursion budget. The chat UI sends
-# recursion_limit: 1000 per run and build_run_config() let that overwrite its own
-# 100 default, so a thrashing run spent all 1000 supersteps (~16 min, 3M+ tokens)
-# before failing with a bare GraphRecursionError. Mounted in both compose lanes
-# too; the ceiling is DEERFLOW_MAX_RECURSION_LIMIT (default 4000 as of 0.2.8 -
-# it was 500, which measured below three successful runs' super-step counts).
-#
-# NOTE (2026-10-30): this COPY used to claim the bake and the mount "cannot
-# diverge" because they point at the same file. That is only true if the file never
-# changes between builds. Measured on the 0.2.7 image: its baked copy still reads
-# `{"recursion_limit": 100}` while the tracked source now defaults to the ceiling.
-# The running stack is correct because the mount wins; the image is stale. Any run
-# WITHOUT the mount - a bare `docker run`, a debug shell, a lane that forgets the
-# mount - would silently reintroduce the 100 floor.
-#
-# scripts/test-baked-patch-parity.ps1 now asserts that a baked patch always has a
-# shadowing mount in both lanes (so a stale bake can only be masked, never live)
-# and reports the drift so the rebuild is a known task rather than a surprise.
-COPY deploy/client-bundle/patches/deer-flow-run-recursion-cap.py /app/backend/app/gateway/services.py
-
 RUN ln -sf /app/backend/.venv/bin/markitdown /usr/local/bin/markitdown
+
+# Pacgate 2026-11-24: the two 2.0.0-era bakes are DELETED, not re-derived.
+# v2.2.0 ships both fixes natively, so carrying our copies would shadow upstream
+# the moment a compose mount is dropped:
+#   - patches/deer-flow-loop-detection.py -> upstream rewrote
+#     middlewares/loop_detection_middleware.py in v2.2.0 (per-run keyed counters;
+#     the behaviour our 2026-10-27 backport supplied). The loop_detection CONFIG
+#     block in the shipped config is retained unchanged - its keys are intact.
+#   - patches/deer-flow-run-recursion-cap.py -> upstream clamps recursion_limit
+#     against AppConfig.max_recursion_limit (default 1000) at the call site.
+#     DEERFLOW_MAX_RECURSION_LIMIT is no longer consulted; the old patch was inert.
+# See docs/superpowers/specs/2026-11-24-deer-flow-2.2.0-upgrade-design.md.
 
 # Pacgate 2026-11-06: strip pymupdf4llm's inline HTML from heading titles.
 #
@@ -78,6 +61,12 @@ RUN ln -sf /app/backend/.venv/bin/markitdown /usr/local/bin/markitdown
 # breaks INSIDE a heading. Measured on the 65-page CJK tutorial PDF: 118 <mark>
 # and 335 <br> in the converted markdown, and 59 of 241 headings arrived as
 # "**<mark>1.1 ...</mark>**".
+#
+# 2026-11-24 (2.2.0): upstream moved outline extraction out of file_conversion.py
+# into file_outline.py and absorbed our fence/comment handling, BOM handling,
+# bounded titles and the bold-title cleaner. The old whole-file fork is deleted;
+# this bake carries ONLY the inline-HTML strip (pymupdf4llm <mark>/<br> on
+# highlighted headings), which upstream still lacks. Everything else is upstream.
 #
 # Those titles are not cosmetic. UploadsMiddleware renders them into the agent's
 # prompt as the "Document outline" section, so the markup was spending prompt
@@ -88,7 +77,7 @@ RUN ln -sf /app/backend/.venv/bin/markitdown /usr/local/bin/markitdown
 # must not reintroduce the defect. Both compose lanes also mount it so a fix can
 # ship without an image rebuild, and scripts/test-baked-patch-parity.ps1 asserts
 # the bake and the mount never point at different code.
-COPY deploy/client-bundle/patches/deer-flow-file-conversion.py /app/backend/packages/harness/deerflow/utils/file_conversion.py
+COPY deploy/client-bundle/patches/deer-flow-file-outline.py /app/backend/packages/harness/deerflow/utils/file_outline.py
 
 # Pacgate 2026-11-06: install pymupdf4llm so the PREFERRED PDF->Markdown path runs.
 #
