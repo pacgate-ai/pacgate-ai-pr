@@ -1,22 +1,22 @@
+import { cleanupFailedProvision } from "./sandbox.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { orgId as configOrgId } from "../config.ts";
 import { arch } from "node:os";
 import { join } from "node:path";
 import { readdir, readFile as fsReadFile } from "node:fs/promises";
-import type { WorkspaceLayer } from "../types.ts";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
 import { createKeyedQueue, sleep } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { nonInteractiveShellPrefix } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
-import { materializeRoLayers } from "./ro-layers.ts";
-import { createExecBackup, createExecFileOps, posixJoin } from "./exec-file-ops.ts";
-import { spawnDockerExec, type DockerExec } from "./docker-exec.ts";
+import { createExecExport, createExecFileOps, posixJoin } from "./exec-file-ops.ts";
+import { dockerContainerNetworks, ensureDockerNetwork, spawnDockerExec, type DockerExec } from "./docker-exec.ts";
 import { ephemeralCredLinkScript } from "../credentials/resident-paths.ts";
 import { ephemeralCredLinkPaths } from "../credentials/resident-paths.ts";
-import { shortHash } from "../util/crypto.ts";
+import { hashId, shortHash } from "../util/crypto.ts";
+import { sandboxTenant } from "./tenant-sandbox-shape.ts";
 import { killableScript, killScript } from "./exec-kill.ts";
+import { execFailureDetail } from "./sandbox.ts";
 import type {
   AgentComputerProfile,
   ExecOptions,
@@ -25,24 +25,25 @@ import type {
   Sandbox,
   SandboxHandle,
   TeardownOptions,
+  ImageFor,
 } from "./sandbox.ts";
 
 const DEFAULT_LOCAL_SANDBOX_IMAGE = "qm-sandbox-local:latest";
 const HOME_DIR = "/root";
 const WORKSPACE_BASENAME = "workspace";
 const AGENT_PORT = 8080;
-const RO_LAYERS_TAR = ".ro-layers.tar";
-const RO_LAYERS_MANIFEST = ".ro-layers.manifest";
 const FINGERPRINT_LABEL = "qm.sandbox-fingerprint";
 const BUILD_HINT = "run `npm run sandbox:local:build`";
+const PREP_TIMEOUT_SEC = 30;
 
 export type { DockerExec };
 
 export interface LocalSandboxOptions {
+  imageFor?: ImageFor;
   image?: string;
   dockerBin?: string;
   cpus?: number;
-  memoryMb?: number;
+  coreContainer?: string;
   defaultTimeoutSec?: number;
   homeDir?: string;
   repoRoot?: string;
@@ -51,7 +52,7 @@ export interface LocalSandboxOptions {
   onError?: (e: { category: string; code: string; message: string; scopeLabel?: string }) => void;
 }
 
-const FINGERPRINT_FIXED_SOURCES = ["fly/Dockerfile", "local/Dockerfile", "aws/microvm-agent/agent.mjs"];
+const FINGERPRINT_FIXED_SOURCES = ["fly/Dockerfile", "local/Dockerfile", "cli/templates/aws/microvm-agent/agent.mjs"];
 
 export async function computeSandboxImageFingerprint(repoRoot: string): Promise<string | null> {
   try {
@@ -75,12 +76,15 @@ export async function computeSandboxImageFingerprint(repoRoot: string): Promise<
 }
 
 export const localContainerName = (scopeId: string): string => `qm-sbx-${localSlug(scopeId)}`;
-export const localVolumeName = (scopeId: string): string => `qm-home-${localSlug(scopeId)}`;
+const volumeForContainer = (name: string): string => name.replace("qm-sbx-", "qm-home-");
+export const localVolumeName = (scopeId: string): string => volumeForContainer(localContainerName(scopeId));
 export const localNetworkName = (containerName: string): string =>
   `qm-net-${containerName.replace(/^qm-(sbx|scratch)-/, "")}`;
 const localScratchName = (key: string): string => `qm-scratch-${localSlug(key)}`;
 
 function localSlug(id: string): string {
+  const tenant = sandboxTenant();
+  if (tenant !== undefined) return hashId([tenant, id], 32);
   const cleaned = id
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
@@ -88,7 +92,7 @@ function localSlug(id: string): string {
   return `${cleaned.slice(0, 40).replace(/-+$/, "") || "scope"}-${shortHash(id)}`;
 }
 
-export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandboxOptions = {}): Sandbox {
+export function createLocalSandbox(opts: LocalSandboxOptions = {}): Sandbox {
   const image = opts.image ?? DEFAULT_LOCAL_SANDBOX_IMAGE;
   const dexec = opts.dockerExec ?? spawnDockerExec(opts.dockerBin ?? "docker");
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -99,7 +103,6 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
 
   const portByName = new Map<string, number>();
   const scopeByContainer = new Map<string, string>();
-  const scratchByKey = new Map<string, string>();
   const activeByContainer = new Map<string, number>();
 
   let preflightDone: Promise<string> | undefined;
@@ -112,18 +115,29 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
         preflightDone = undefined;
         throw new Error("SANDBOX_BACKEND=local requires a running Docker daemon (is Docker Desktop running?)");
       }
-      const img = await dexec([
-        "image",
-        "inspect",
-        "-f",
-        `{{.Id}} {{if .Config.Labels}}{{index .Config.Labels "${FINGERPRINT_LABEL}"}}{{end}}`,
-        image,
-      ]);
+      if (opts.coreContainer) {
+        const forwarding = await dexec(["exec", opts.coreContainer, "cat", "/proc/sys/net/ipv4/ip_forward"]);
+        if (forwarding.code !== 0 || forwarding.stdout.trim() !== "0") {
+          preflightDone = undefined;
+          throw new Error(
+            `local sandboxes require net.ipv4.ip_forward=0 in the core container: ${forwarding.stderr.trim() || forwarding.stdout.trim()}`,
+          );
+        }
+      }
+      const img = await dexec(["image", "inspect", "-f", "{{.Id}}", image]);
       if (img.code !== 0) {
         preflightDone = undefined;
         throw new Error(`local sandbox image ${image} not found — ${BUILD_HINT}`);
       }
-      const [imageId = "", labeled = ""] = img.stdout.trim().split(/\s+/);
+      const imageId = img.stdout.trim();
+      const label = await dexec([
+        "image",
+        "inspect",
+        "-f",
+        `{{if .Config.Labels}}{{index .Config.Labels "${FINGERPRINT_LABEL}"}}{{end}}`,
+        image,
+      ]);
+      const labeled = label.code === 0 ? label.stdout.trim() : "";
       if (!staleWarned) {
         const want = await computeSandboxImageFingerprint(opts.repoRoot ?? process.cwd());
         if (want && labeled && labeled !== want) {
@@ -136,11 +150,27 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
     return preflightDone;
   }
 
-  async function containerState(name: string): Promise<{ running: boolean; imageId: string } | null> {
-    const r = await dexec(["inspect", "-f", "{{.State.Running}} {{.Image}}", name]);
+  async function containerState(
+    name: string,
+  ): Promise<{ running: boolean; imageId: string; rawSocketsDisabled: boolean } | null> {
+    const r = await dexec([
+      "inspect",
+      "-f",
+      "[{{json .State.Running}},{{json .Image}},{{json .HostConfig.CapDrop}}]",
+      name,
+    ]);
     if (r.code !== 0) return null;
-    const [running = "", imageId = ""] = r.stdout.trim().split(/\s+/);
-    return { running: running === "true", imageId };
+    try {
+      const [running, imageId, droppedCapabilities] = JSON.parse(r.stdout) as [boolean, string, string[] | null];
+      return { running, imageId, rawSocketsDisabled: droppedCapabilities?.includes("CAP_NET_RAW") ?? false };
+    } catch (cause) {
+      throw new Error(`docker inspect ${name} returned invalid container state: ${r.stdout}`, { cause });
+    }
+  }
+
+  async function removeDockerResource(args: string[]): Promise<void> {
+    const result = await dexec(args);
+    if (result.code !== 0) throw new Error(`docker ${args.join(" ")}: ${result.stderr.trim()}`);
   }
 
   async function resolvePort(name: string): Promise<number> {
@@ -158,41 +188,6 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
     return port;
   }
 
-  // ── Pacgate: reach the agent daemon via the container IP ──────────────
-  //
-  // Upstream fetches http://127.0.0.1:<published-port> and that works when
-  // core runs directly on the docker host (upstream's `qm up` path): the
-  // 127.0.0.1 the publish binds IS the host's loopback.
-  //
-  // Our deployment runs core INSIDE a container (compose.qm.yaml), so core's
-  // 127.0.0.1 is core's own network namespace, NOT the host loopback where
-  // Docker publishes the port. Every daemon() call got "Connection refused",
-  // surfaced to agents as "exec daemon never became reachable: fetch failed"
-  // (tape-verified 2026-10-05), then the provision-failure path stopped the
-  // container (exit 137) so the next attempt spawned a fresh sandbox that hit
-  // the same wall.
-  //
-  // Fix: resolve the sandbox's IP on its own bridge network (core can route
-  // to it - different bridge subnets but both docker-managed) and hit that
-  // directly. `docker inspect` runs through the SAME docker CLI/socket the
-  // rest of this backend uses. Loopback stays as a fallback for the upstream
-  // on-host layout.
-  const ipByContainer = new Map<string, string>();
-
-  async function resolveDaemonBase(name: string): Promise<string> {
-    const ip = ipByContainer.get(name);
-    if (ip) return `http://${ip}:${AGENT_PORT}`;
-    const r = await dexec(["inspect", "-f", "{{json .NetworkSettings.Networks}}", name]);
-    if (r.code === 0) {
-      const m = r.stdout.match(/"IPAddress":"(10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)"/);
-      if (m) {
-        ipByContainer.set(name, m[1]);
-        return `http://${m[1]}:${AGENT_PORT}`;
-      }
-    }
-    return `http://127.0.0.1:${await resolvePort(name)}`;
-  }
-
   async function daemon(
     name: string,
     path: string,
@@ -200,9 +195,12 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<{ status: number; text: string }> {
-    const base = await resolveDaemonBase(name);
+    await preflight();
+    const base = opts.coreContainer
+      ? `http://${name}:${AGENT_PORT}${path}`
+      : `http://127.0.0.1:${await resolvePort(name)}${path}`;
     const signals = [AbortSignal.timeout(timeoutMs ?? 30_000), ...(signal ? [signal] : [])];
-    const res = await fetchImpl(`${base}${path}`, {
+    const res = await fetchImpl(base, {
       method: body === undefined ? "GET" : "POST",
       ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
       signal: AbortSignal.any(signals),
@@ -228,70 +226,18 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
 
   async function startContainer(name: string): Promise<void> {
     portByName.delete(name);
-    ipByContainer.delete(name);
     const r = await dexec(["start", name]);
     if (r.code !== 0) throw new Error(`docker start ${name} failed: ${r.stderr.trim()}`);
+    await connectCore(await ensureNetwork(name));
     await waitDaemon(name);
   }
 
-  // Pacgate (2026-10-05, "network not found" incident): a parked sandbox whose
-  // qm-net-* network was deleted (destroy teardown that network-rm-ed while a
-  // concurrent rm -f lost the race, or manual cleanup) fails docker start
-  // FOREVER - the container record pins the dead network ID, so every later
-  // exec dies with `network <id> not found` and only manual cleanup recovers
-  // it. Heal exactly that state instead of failing: when start reports the
-  // network missing, replace the container in place. The scope volume
-  // (qm-home-*) survives the recreate, so files stay; only the parked
-  // process state is lost.
-  function isNetworkMissingStart(r: { stderr: string }): boolean {
-    return /failed to set up container networking|network .+ not found/i.test(r.stderr);
-  }
-
-  function handleScratchOf(name: string): boolean {
-    return name.startsWith("qm-scratch-") || !![...scratchByKey.values()].includes(name);
-  }
-
-  async function recreateContainerWithVolume(name: string, scope: string | undefined, scratch: boolean): Promise<void> {
-    await dexec(["rm", "-f", name]);
-    await dexec(["network", "rm", localNetworkName(name)]).catch(swallowAs("local-sandbox: heal network rm", undefined));
-    if (scratch) {
-      // Scratch containers never mount a scope volume; recreate the same way
-      // ensureScratch does so the healed shape matches the original.
-      await runContainer(name, undefined, false);
-      return;
-    }
-    const volume = localVolumeName(scope ?? name);
-    const hadVolume = (await dexec(["volume", "inspect", volume])).code === 0;
-    if (!hadVolume) {
-      const created = await dexec(["volume", "create", volume]);
-      if (created.code !== 0) throw new Error(`docker volume create ${volume} failed: ${created.stderr.trim()}`);
-    }
-    await runContainer(name, scope, true);
-  }
-
   async function ensureRunning(name: string): Promise<void> {
-    let state = await containerState(name);
+    const state = await containerState(name);
     if (!state) throw new Error(`local sandbox container ${name} is gone`);
-    if (!state.running) {
-      try {
-        await startContainer(name);
-      } catch (err) {
-        if (!isNetworkMissingStart({ stderr: errMessage(err) })) throw err;
-        if (!staleWarned) {
-          staleWarned = true;
-          console.warn(`[local-sandbox] sandbox ${name}: network is gone - recreating the container in place`);
-        }
-        // Scratch containers are named qm-scratch-<slug> (localScratchName IS
-        // the container name), which survives core restarts where the
-        // scratchByKey map is empty; map lookup alone would misclassify them
-        // and heal a scratch box onto a scope volume.
-        const scope = scopeByContainer.get(name);
-        const scratch = handleScratchOf(name);
-        await recreateContainerWithVolume(name, scope, scratch);
-      }
-      state = await containerState(name);
-      if (!state?.running) throw new Error(`local sandbox ${name}: network-missing recreate did not start the container`);
-    }
+    if (!state.rawSocketsDisabled)
+      throw new Error(`local sandbox container ${name} retains NET_RAW and must be provisioned again before use`);
+    if (!state.running) await startContainer(name);
   }
 
   async function execRaw(name: string, command: string, timeoutSec: number, signal?: AbortSignal): Promise<ExecResult> {
@@ -316,17 +262,32 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
   }
 
   async function ensureNetwork(name: string): Promise<string> {
-    const net = localNetworkName(name);
-    if ((await dexec(["network", "inspect", net])).code !== 0) {
-      const r = await dexec(["network", "create", net]);
-      if (r.code !== 0 && !/already exists/i.test(r.stderr)) {
-        throw new Error(`docker network create ${net} failed: ${r.stderr.trim()}`);
-      }
-    }
-    return net;
+    return ensureDockerNetwork(dexec, localNetworkName(name));
   }
 
-  async function runContainer(name: string, scope: string | undefined, withVolume: boolean): Promise<void> {
+  async function connectCore(net: string): Promise<void> {
+    if (!opts.coreContainer) return;
+    await preflight();
+    const r = await dexec(["network", "connect", net, opts.coreContainer]);
+    if (r.code !== 0 && !(await dockerContainerNetworks(dexec, opts.coreContainer))?.includes(net)) {
+      throw new Error(`docker network connect ${net} ${opts.coreContainer} failed: ${r.stderr.trim()}`);
+    }
+  }
+
+  async function disconnectCore(net: string): Promise<void> {
+    if (!opts.coreContainer) return;
+    await dexec(["network", "disconnect", net, opts.coreContainer]).catch(
+      swallowAs("local-sandbox: network disconnect", undefined),
+    );
+  }
+
+  async function runContainer(
+    name: string,
+    scope: string | undefined,
+    withVolume: boolean,
+    memoryGb?: number,
+    chosen?: string,
+  ): Promise<void> {
     const net = await ensureNetwork(name);
     const args = [
       "run",
@@ -342,95 +303,84 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
       "agent_env=dev",
       "--network",
       net,
+      "--cap-drop=CAP_NET_RAW",
       ...(withVolume && scope ? ["-v", `${localVolumeName(scope)}:${homeDir}`] : []),
-      "-p",
-      `127.0.0.1:0:${AGENT_PORT}`,
+      ...(opts.coreContainer ? [] : ["-p", `127.0.0.1:0:${AGENT_PORT}`]),
       "--add-host=host.docker.internal:host-gateway",
-      // Pacgate (verified 2026-10-05): FLY_RESIDENT_ENV_* exists in the core
-      // process env (compose.qm.yaml) but NOTHING in this core build reads it -
-      // that prefix is the upstream Fly backend's carrier, and the local
-      // backend has no reader. Shell tools in the sandbox (pacgate-qm) need
-      // these as bare env names, so forward each non-empty value here with the
-      // prefix stripped via `docker run -e`. Resident keys reach the daemon
-      // every exec path (run() and process sessions source handle/env the same
-      // way), egress stays `none`, and the single-firm AIPC model keeps this
-      // acceptable. Only container-CREATION sees -e; removed/re-created
-      // sandboxes pick it up, paused ones re-created by image change do too.
-      ...Object.entries(process.env)
-        .filter(([k, v]) => k.startsWith("FLY_RESIDENT_ENV_") && v && v.trim() !== "")
-        .flatMap(([k, v]) => ["-e", `${k.slice("FLY_RESIDENT_ENV_".length)}=${v}`]),
       ...(opts.cpus ? ["--cpus", String(opts.cpus)] : []),
-      ...(opts.memoryMb ? ["--memory", `${opts.memoryMb}m`] : []),
-      image,
+      ...(memoryGb ? ["--memory", `${memoryGb}g`] : []),
+      chosen ?? image,
     ];
     const r = await dexec(args, 120_000);
     if (r.code !== 0) throw new Error(`docker run ${name} failed: ${r.stderr.trim()}`);
     portByName.delete(name);
-    ipByContainer.delete(name);
+    await connectCore(net);
     await waitDaemon(name);
   }
 
-  async function ensureContainer(scope: string): Promise<{ name: string; coldStart: boolean }> {
-    return provisionQueue(scope, async () => {
-      const imageId = await preflight();
-      const name = localContainerName(scope);
+  async function ensureContainer(scope: string, memoryGb?: number): Promise<{ name: string; coldStart: boolean }> {
+    const name = localContainerName(scope);
+    return provisionQueue(name, async () => {
+      let imageId = await preflight();
+      const chosen = await opts.imageFor?.(scope);
+      if (chosen) {
+        const inspected = await dexec(["image", "inspect", "-f", "{{.Id}}", chosen]);
+        if (inspected.code !== 0)
+          throw new Error(`local sandbox image ${chosen} not found: ${inspected.stderr.trim()}`);
+        imageId = inspected.stdout.trim();
+      }
       scopeByContainer.set(name, scope);
       const state = await containerState(name);
-      if (state && state.imageId === imageId) {
+      if (state && state.imageId === imageId && state.rawSocketsDisabled) {
         if (!state.running) await startContainer(name);
+        else await connectCore(await ensureNetwork(name));
         activeByContainer.set(name, (activeByContainer.get(name) ?? 0) + 1);
         return { name, coldStart: false };
       }
-      if (state) await dexec(["rm", "-f", name]);
+      if (state) await removeDockerResource(["rm", "-f", name]);
       const volume = localVolumeName(scope);
       const hadVolume = (await dexec(["volume", "inspect", volume])).code === 0;
       if (!hadVolume) {
         const created = await dexec(["volume", "create", volume]);
         if (created.code !== 0) throw new Error(`docker volume create ${volume} failed: ${created.stderr.trim()}`);
       }
-      await runContainer(name, scope, true);
+      await runContainer(name, scope, true, memoryGb, chosen);
       activeByContainer.set(name, (activeByContainer.get(name) ?? 0) + 1);
       return { name, coldStart: !hadVolume };
     });
   }
 
   async function ensureScratch(key: string): Promise<{ name: string; coldStart: boolean }> {
-    return provisionQueue(`scratch:${key}`, async () => {
+    const name = localScratchName(key);
+    return provisionQueue(name, async () => {
       await preflight();
-      const name = localScratchName(key);
-      scratchByKey.set(key, name);
       const state = await containerState(name);
-      if (state) {
+      if (state?.rawSocketsDisabled) {
         if (!state.running) await startContainer(name);
+        else await connectCore(await ensureNetwork(name));
         activeByContainer.set(name, (activeByContainer.get(name) ?? 0) + 1);
         return { name, coldStart: false };
       }
+      if (state) await removeDockerResource(["rm", "-f", name]);
       await runContainer(name, undefined, false);
       activeByContainer.set(name, (activeByContainer.get(name) ?? 0) + 1);
       return { name, coldStart: true };
     });
   }
 
-  function teardownQueueKey(handle: SandboxHandle): string {
-    if (handle.scratch) {
-      for (const [k, name] of scratchByKey) if (name === handle.id) return `scratch:${k}`;
-      return handle.id;
-    }
-    return scopeByContainer.get(handle.id) ?? handle.id;
-  }
-
   const profile: AgentComputerProfile = {
     backend: "local-docker",
+    sizesMemory: true,
     writablePersistence: "resident_disk",
     processSessions: true,
+    parksOnTeardown: true,
     egressEnforcement: "none",
     spec: {
-      os: `Debian 12 (bookworm), glibc — local Docker container on a ${arch()} host (dev only)`,
+      os: `Debian 12 (bookworm), glibc — local Docker container on a ${arch()} host`,
       runtimes: ["Node 24", "Python 3 (venv on PATH — `pip install` just works)"],
       tools: ["git", "curl", "wget", "jq", "unzip", "gnupg", "python3", "gh", "aws (CLI v2)"],
       notInstalled: ["gcloud", "kubectl", "flyctl", "glab"],
       ...(opts.cpus ? { cpus: opts.cpus } : {}),
-      ...(opts.memoryMb ? { memoryMb: opts.memoryMb } : {}),
       homeDir,
       workdir: workspaceDir,
     },
@@ -451,7 +401,7 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
     writeInline: (id, abs, data) => writeAbsBytes(id, abs, data),
   });
 
-  const execBackup = createExecBackup({
+  const execExport = createExecExport({
     label: "local",
     exec: (id, script, t) => execRaw(id, script, t),
     readAbsBytes,
@@ -468,14 +418,47 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
     listProcesses: procSessions.listProcesses,
     ...execFileOps,
 
-    async provision(layers: WorkspaceLayer[], provOpts?: ProvisionOptions): Promise<SandboxHandle> {
+    async provision(scope: string, provOpts?: ProvisionOptions): Promise<SandboxHandle> {
       const scratch = provOpts?.scratch;
-      const writable = layers.find((l) => l.mode === "rw") ?? layers[0];
-      const scope = writable?.scopeId ?? "default";
-      const body = scratch ? await ensureScratch(scratch.key) : await ensureContainer(scope);
+      const body = scratch ? await ensureScratch(scratch.key) : await ensureContainer(scope, provOpts?.memoryGb);
       const name = body.name;
 
-      const env = provOpts?.env && Object.keys(provOpts.env).length ? provOpts.env : undefined;
+      // ── Pacgate: forward the deployment's sandbox credentials ──────────────
+      //
+      // WHY THIS PATCH EXISTS (2026-11-29). `FLY_RESIDENT_ENV_*` is set on the core
+      // container by compose.qm.yaml, and NOTHING in upstream 0.1.18 reads it. The
+      // prefix was honoured only by our old local-sandbox patch, which 0.1.18 made
+      // unnecessary (QM_CORE_CONTAINER replaced its other job) and which was deleted
+      // with the rest of `patch/` - taking the only reader with it.
+      //
+      // The consequence was invisible: the sandbox boots, `pacgate-qm` is on PATH,
+      // and every call dies with "PACGATE_API_URL is required" because the container
+      // was created with no -e flags at all. The qm co-work lane could not reach
+      // pacgate-api or OpenViking, while deer-flow's identical lane kept working and
+      // masked it.
+      //
+      // WHERE TO PUT IT. `provision()` is the one point that builds the handle every
+      // exec path reads - run() shells out `export K=V` from handle.env, and process
+      // sessions do the same - so forwarding here reaches both without touching
+      // either. `provOpts.env` wins on collision, because a turn-supplied value is
+      // more specific than a deployment default.
+      //
+      // SECRETS REACH ONLY sandboxed code, which is already the trust boundary that
+      // holds the model's tool calls; the sandbox is cap-drop=CAP_NET_RAW and sits
+      // on its own network. Names are NOT logged: a startup log listing them would
+      // be harmless, but the next person to add a value to that log would not know
+      // that, so nothing is printed here at all.
+      const residentEnv: Record<string, string> = {};
+      const RESIDENT_PREFIX = "FLY_RESIDENT_ENV_";
+      for (const [key, value] of Object.entries(process.env)) {
+        if (!key.startsWith(RESIDENT_PREFIX)) continue;
+        const name = key.slice(RESIDENT_PREFIX.length);
+        if (name && value && value.trim() !== "") residentEnv[name] = value;
+      }
+      const env =
+        Object.keys(residentEnv).length || (provOpts?.env && Object.keys(provOpts.env).length)
+          ? { ...residentEnv, ...(provOpts?.env ?? {}) }
+          : undefined;
       const handle: SandboxHandle = {
         id: name,
         rootDir: workspaceDir,
@@ -486,24 +469,19 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
       };
 
       try {
-        const prep = await execRaw(name, `mkdir -p ${shq(workspaceDir)} && ${ephemeralCredLinkScript(homeDir)}`, 30);
-        if (prep.code !== 0) throw new Error(`local sandbox provision prep failed: ${prep.stderr.slice(0, 200)}`);
-
-        await materializeRoLayers(
-          workspace,
-          layers,
-          handle,
-          {
-            readFile: (h, rel) => sandbox.readFile(h, rel),
-            writeFileBytes: (h, rel, data) => sandbox.writeFileBytes(h, rel, data),
-            exec: (script, t) => execRaw(name, script, t),
-          },
-          { manifest: RO_LAYERS_MANIFEST, tar: RO_LAYERS_TAR, label: "local" },
+        const prep = await execRaw(
+          name,
+          `mkdir -p ${shq(workspaceDir)} && ${ephemeralCredLinkScript(homeDir)}`,
+          PREP_TIMEOUT_SEC,
         );
+        if (prep.code !== 0)
+          throw new Error(
+            `local sandbox provision prep failed: ${execFailureDetail(prep, PREP_TIMEOUT_SEC).slice(0, 200)}`,
+          );
 
         return handle;
       } catch (err) {
-        await sandbox.teardown(handle).catch(swallowAs("local-sandbox: teardown after failed provision", undefined));
+        await cleanupFailedProvision(sandbox, handle, err);
         throw err;
       }
     },
@@ -521,10 +499,10 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
       const fireKill = () => {
         execRaw(handle.id, killScript(killUid), 15).catch(swallowAs("local-sandbox: kill in-flight exec", undefined));
       };
-      if (signal.aborted) fireKill();
       const onAbort = () => fireKill();
       signal.addEventListener("abort", onAbort, { once: true });
       try {
+        signal.throwIfAborted();
         return await execRaw(handle.id, killableScript(script, killUid), timeoutSec, signal);
       } finally {
         signal.removeEventListener("abort", onAbort);
@@ -545,10 +523,28 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
       return bytes === null ? null : Buffer.from(bytes).toString("utf8");
     },
 
-    backupComputer: execBackup.backupComputer,
+    exportFiles: execExport.exportFiles,
+
+    async destroyScope(scopeId: string): Promise<void> {
+      const name = localContainerName(scopeId);
+      return provisionQueue(name, async () => {
+        const network = localNetworkName(name);
+        await removeDockerResource(["rm", "-f", name]);
+        if (opts.coreContainer) {
+          const result = await dexec(["network", "disconnect", "-f", network, opts.coreContainer]);
+          if (result.code !== 0 && (await dockerContainerNetworks(dexec, opts.coreContainer))?.includes(network))
+            throw new Error(`docker network disconnect ${network}: ${result.stderr.trim()}`);
+        }
+        await removeDockerResource(["network", "rm", "-f", network]);
+        await removeDockerResource(["volume", "rm", "-f", localVolumeName(scopeId)]);
+        activeByContainer.delete(name);
+        scopeByContainer.delete(name);
+        portByName.delete(name);
+      });
+    },
 
     async teardown(handle, tdOpts?: TeardownOptions): Promise<void> {
-      return provisionQueue(teardownQueueKey(handle), async () => {
+      return provisionQueue(handle.id, async () => {
         const remaining = (activeByContainer.get(handle.id) ?? 1) - 1;
         if (remaining > 0) {
           activeByContainer.set(handle.id, remaining);
@@ -557,48 +553,29 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
         activeByContainer.delete(handle.id);
 
         if (handle.scratch) {
-          for (const [k, name] of scratchByKey) if (name === handle.id) scratchByKey.delete(k);
-          await dexec(["rm", "-f", handle.id]).catch(swallowAs("local-sandbox: scratch rm", undefined));
-          const gone = (await dexec(["inspect", "-f", "{{.Id}}", handle.id])).code !== 0;
-          if (gone)
-            await dexec(["network", "rm", localNetworkName(handle.id)]).catch(
-              swallowAs("local-sandbox: scratch network rm", undefined),
-            );
+          if (tdOpts?.destroy) await dexec(["rm", "-f", handle.id]);
+          else await dexec(["rm", "-f", handle.id]).catch(swallowAs("local-sandbox: scratch rm", undefined));
+          await disconnectCore(localNetworkName(handle.id));
+          await dexec(["network", "rm", localNetworkName(handle.id)]).catch(
+            swallowAs("local-sandbox: scratch network rm", undefined),
+          );
           portByName.delete(handle.id);
-          ipByContainer.delete(handle.id);
           return;
         }
 
         if (tdOpts?.keepWarm) return;
 
         if (tdOpts?.destroy) {
-          const rm = await dexec(["rm", "-f", handle.id]).catch(() => ({ code: 1, stderr: "rm -f threw", stdout: "" }));
-          // Pacgate (the "network not found" incident, 2026-10-05): network rm
-          // is only safe when the container record is actually gone. If rm -f
-          // failed, deleting the network strands the stopped container on a
-          // dead network ID and every later `docker start` fails forever.
-          const gone = (await dexec(["inspect", "-f", "{{.Id}}", handle.id])).code !== 0;
-          if (gone) {
-            await dexec(["network", "rm", localNetworkName(handle.id)]).catch(
-              swallowAs("local-sandbox: destroy network rm", undefined),
-            );
-          }
-          else {
-            opts.onError?.({
-              category: "sandbox_park",
-              code: "destroy_rm_incomplete",
-              message: `destroy teardown: container ${handle.id} could not be removed (${rm.stderr.trim()}); network ${localNetworkName(handle.id)} left in place`,
-              ...(scopeByContainer.get(handle.id) ? { scopeLabel: scopeByContainer.get(handle.id)! } : {}),
-            });
-          }
-          const scope = scopeByContainer.get(handle.id);
-          if (scope)
-            await dexec(["volume", "rm", localVolumeName(scope)]).catch(
-              swallowAs("local-sandbox: destroy volume rm", undefined),
-            );
+          await dexec(["rm", "-f", handle.id]).catch(swallowAs("local-sandbox: destroy rm", undefined));
+          await disconnectCore(localNetworkName(handle.id));
+          await dexec(["network", "rm", localNetworkName(handle.id)]).catch(
+            swallowAs("local-sandbox: destroy network rm", undefined),
+          );
+          await dexec(["volume", "rm", volumeForContainer(handle.id)]).catch(
+            swallowAs("local-sandbox: destroy volume rm", undefined),
+          );
           scopeByContainer.delete(handle.id);
           portByName.delete(handle.id);
-          ipByContainer.delete(handle.id);
           return;
         }
 
@@ -611,7 +588,6 @@ export function createLocalSandbox(workspace: WorkspaceStore, opts: LocalSandbox
             ...(scopeByContainer.get(handle.id) ? { scopeLabel: scopeByContainer.get(handle.id)! } : {}),
           });
         portByName.delete(handle.id);
-        ipByContainer.delete(handle.id);
       });
     },
   };
