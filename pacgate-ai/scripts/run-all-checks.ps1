@@ -89,6 +89,10 @@ $gates = @(    'scripts/test-install-render.ps1'
     'scripts/test-connector-template-safety.ps1'
     'scripts/test-install-repo-pull.ps1'
     'scripts/test-update-end-to-end.ps1'
+    # Installer rehearsal proves that the update reaches config and container
+    # pins. It does not apply migrations to a populated pre-upgrade database, so
+    # this isolated Postgres gate owns that separate upgrade contract.
+    'scripts/test-upgrade-migrations.ps1'
     # install.ps1 -Update executes the OLD body after refreshing the repo, because
     # PowerShell parses a whole script before running it. Any step defined BEFORE
     # the repo refresh was therefore undeliverable in a single update - the machine
@@ -1225,18 +1229,19 @@ $gates += 'scripts/test-skills-and-templates.ps1'
 # on a volume. Turning it on is two keys and one path, and a future edit could
 # silently revert any of them.
 #
-# The subtle half is the one worth a gate. `allowed_tools` is a UNION across
-# loaded skills, and once ANY skill declares it, skills that omit it contribute
-# nothing (measured: one declaring ["bash"] collapses 45 tools to 1). A
-# self-evolving agent can author exactly that, so this checks the union cannot
-# amputate the surface, not just that the flag is on.
+# The second half is the one worth a gate. On the 0.2.x stack a skill's
+# `allowed_tools` was unioned across loaded skills and could amputate the tool
+# surface; 2.2.0 made it non-enforced compatibility metadata. What still breaks
+# silently in 2.2.0 is a seed whose `allowed-tools` fails to parse - the loader
+# drops the skill with a single log line and the agent ships without a playbook
+# the firm relies on. This asserts the seeds load and the playbooks' tools bind.
 #
 # E1 skill_evolution.enabled is true                (else skill_manage is unbound)
 # E2 skills.path is on the persistent .deer-flow volume
 # E3 both compose lanes mount the seed corpus read-only
 # E4 every seed's name matches its directory and has a matchable description
-# E5 no seed declares a partial allowed-tools
-# E6 live: the running stack loads the seeds with the surface intact
+# E5 any declared allowed-tools parses (a parse failure silently drops the skill)
+# E6 live: the running stack loads the seeds and the playbooks' tools are bound
 $gates += 'scripts/test-skill-evolution.ps1'
 
 # LAYA DECISION ENGINE, registered 2026-11-29.
@@ -1260,6 +1265,12 @@ $gates += 'scripts/test-skill-evolution.ps1'
 $gates += 'scripts/test-laya-tools.ps1'
 
 $failed = @()
+$registeredPasses = 0
+$registeredSkips = 0
+$registeredMissing = 0
+$measurementCompletes = 0
+$measurementOpen = 0
+$measurementSkips = 0
 
 # Suite launcher. Windows PowerShell 5.1 machines have no `pwsh`; hardcoding the
 # launcher made the runner "pass" 34 suites it never ran (each invocation failed
@@ -1272,6 +1283,7 @@ Write-Host '=== Gates (non-zero exit = FAILURE) ===' -ForegroundColor Cyan
 foreach ($s in $gates) {
     if (-not (Test-Path $s)) {
         Write-Host ("  SKIP {0} (missing)" -f (Split-Path $s -Leaf)) -ForegroundColor Yellow
+        $registeredMissing++
         continue
     }
     $out = & $psLauncher -NoProfile -ExecutionPolicy Bypass -File $s 2>&1
@@ -1279,6 +1291,7 @@ foreach ($s in $gates) {
     $tail = (($out | Where-Object { $_ -match '\d+ passed|ALL .*PASSED|RESULT|members present' } | Select-Object -Last 2) -join ' ; ')
     if ($code -eq 0) {
         Write-Host ("  PASS {0,-46} {1}" -f (Split-Path $s -Leaf), $tail) -ForegroundColor Green
+        $registeredPasses++
     }
     elseif ($code -eq 2) {
         # Exit 2 = CANNOT CHECK, the same contract the live-stack loop below
@@ -1300,6 +1313,7 @@ foreach ($s in $gates) {
         # failure still exits 1 and is still red, and a skip is always printed
         # rather than absorbed.
         Write-Host ("  SKIP {0,-46} CANNOT CHECK (exit 2) {1}" -f (Split-Path $s -Leaf), $tail) -ForegroundColor Yellow
+        $registeredSkips++
     }
     else {
         Write-Host ("  FAIL {0,-46} exit={1} {2}" -f (Split-Path $s -Leaf), $code, $tail) -ForegroundColor Red
@@ -1312,6 +1326,7 @@ Write-Host '=== Measurements (exit code is the RESULT, not a failure) ===' -Fore
 foreach ($s in $measurements) {
     if (-not (Test-Path $s)) {
         Write-Host ("  SKIP {0} (missing)" -f (Split-Path $s -Leaf)) -ForegroundColor Yellow
+        $measurementSkips++
         continue
     }
     $out = & $psLauncher -NoProfile -ExecutionPolicy Bypass -File $s 2>&1
@@ -1325,12 +1340,19 @@ foreach ($s in $measurements) {
         $why = (($out | Where-Object { $_ -match 'CANNOT CHECK' } | Select-Object -Last 1) -join ' ')
         if (-not $why) { $why = 'CANNOT CHECK' }
         Write-Host ("  {0,-46} {1}" -f (Split-Path $s -Leaf), $why) -ForegroundColor Yellow
+        $measurementSkips++
         continue
     }
     $label = if ($code -eq 0) { 'complete' } else { 'open work remains' }
     $c = if ($code -eq 0) { 'Green' } else { 'Yellow' }
     $clean = ($gaps -replace '\s+', ' ').Trim()
     Write-Host ("  {0,-46} {1}  [{2}]" -f (Split-Path $s -Leaf), $label, $clean) -ForegroundColor $c
+    if ($code -eq 0) {
+        $measurementCompletes++
+    }
+    else {
+        $measurementOpen++
+    }
 }
 
 Write-Output ''
@@ -1338,6 +1360,7 @@ Write-Host '=== Live-stack gates (exit 2 = CANNOT CHECK, not a failure) ===' -Fo
 foreach ($s in $liveStackGates) {
     if (-not (Test-Path $s)) {
         Write-Host ("  SKIP {0} (missing)" -f (Split-Path $s -Leaf)) -ForegroundColor Yellow
+        $registeredMissing++
         continue
     }
     $out = & $psLauncher -NoProfile -ExecutionPolicy Bypass -File $s 2>&1
@@ -1345,11 +1368,13 @@ foreach ($s in $liveStackGates) {
     $tail = (($out | Where-Object { $_ -match '\d+ passed|ALL .*PASSED|RESULT|CANNOT CHECK|members present' } | Select-Object -Last 2) -join ' ; ')
     if ($code -eq 0) {
         Write-Host ("  PASS   {0,-44} {1}" -f (Split-Path $s -Leaf), $tail) -ForegroundColor Green
+        $registeredPasses++
     }
     elseif ($code -eq 2) {
         # Reported, never silently absorbed: a "cannot check" must never be read
         # as a pass, and this label says so. Stack unreachable is not a code bug.
         Write-Host ("  SKIP   {0,-44} CANNOT CHECK (exit 2) {1}" -f (Split-Path $s -Leaf), $tail) -ForegroundColor Yellow
+        $registeredSkips++
     }
     else {
         Write-Host ("  FAIL   {0,-44} exit={1} {2}" -f (Split-Path $s -Leaf), $code, $tail) -ForegroundColor Red
@@ -1358,8 +1383,23 @@ foreach ($s in $liveStackGates) {
 }
 
 Write-Output ''
+$registered = $gates.Count + $liveStackGates.Count
+Write-Host (
+    "RESULT: registered={0} passed={1} skipped={2} missing={3} failed={4}; measurements complete={5} open={6} skipped={7}" -f
+    $registered, $registeredPasses, $registeredSkips, $registeredMissing, $failed.Count,
+    $measurementCompletes, $measurementOpen, $measurementSkips
+) -ForegroundColor Cyan
+
 if ($failed.Count -eq 0) {
-    Write-Host ("ALL {0} GATES PASSED ({1} live-stack gate(s) checked separately)" -f $gates.Count, $liveStackGates.Count) -ForegroundColor Green
+    if ($registeredSkips -eq 0 -and $registeredMissing -eq 0) {
+        Write-Host ("ALL {0} GATES PASSED ({1} live-stack gate(s) checked separately)" -f $registered, $liveStackGates.Count) -ForegroundColor Green
+    }
+    else {
+        Write-Host (
+            "NO GATE FAILURES: {0} passed, {1} skipped, {2} missing ({3} live-stack gates registered)" -f
+            $registeredPasses, $registeredSkips, $registeredMissing, $liveStackGates.Count
+        ) -ForegroundColor Green
+    }
     exit 0
 }
 Write-Host ("{0} GATE(S) FAILED:" -f $failed.Count) -ForegroundColor Red

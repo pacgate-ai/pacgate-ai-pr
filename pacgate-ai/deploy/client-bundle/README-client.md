@@ -1,18 +1,31 @@
-# Pacgate-ai Client Bundle v0.3.9
+# Pacgate-ai Client Bundle v0.3.16
 
 ## Quick start
 
 1. Install Docker Desktop (https://docs.docker.com/desktop/)
 2. Install Ollama (https://ollama.com) and run `ollama signin` (the research
-   chat models route through ollama.com; see `ollama-models.txt`)
+   chat models route through ollama.com; see `ollama-models.txt` and
+   `ollama-models.aipc-32g.txt`)
 3. Clone the repo: `git clone https://github.com/JZKK720/pacgate-ai-pr.git`
    and work in `pacgate-ai-pr\deploy\client-bundle`
 4. Copy `.env.example` to `.env` and fill in all five values — DB password,
    JWT secret, tenant id, and **both OpenViking keys** (32-char hex each; the
    installer stops without them)
-5. Run: `.\install.ps1` (pulls public GHCR images — no docker login — and the
-   Ollama models, and renders the OpenViking configs)
+5. On the 32 GB RAM + 16 GB RX 7600 XT AIPC, run:
+   `.\install.ps1 -ModelProfile Aipc32`. It renders Qwen4 as local master and
+   Inkling Mini as local sub, pulls public GHCR images (no Docker login), and
+   renders OpenViking config.
 6. Open browser: `http://localhost:8089`
+
+For an existing Pacgate bundle, do not re-clone or overwrite `.env`:
+
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+This first in-place update records the profile. Later updates can use
+`.\install.ps1 -Update` and the saved profile is preserved. Already-installed
+Ollama models are not downloaded again.
 
 Full step-by-step (tenant seeding, model overrides, qm, acceptance):
 see `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`.
@@ -27,9 +40,10 @@ see `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`.
 | OpenViking | 1933 | Long-term memory lane (MCP) |
 | Postgres | 5432 (internal) | Metadata database |
 
-QM (co-working workspace) runs **separately** via `qm up`. Its front door is port
-**8181** - sign in there. That port proxies to web-ui (8182) and admin (8183);
-opening 8182 directly skips authentication.
+QM (co-working workspace) runs **separately** via `docker compose -f qm-pacgate/compose.qm.yaml up -d`.
+Its front door is port **8182** - sign in there. In 0.1.18+ the old portal/web-ui/admin/auth
+services were collapsed into `core`, which serves the browser UI, the sign-in form and the
+API on that one port. There is no separate portal to bypass.
 
 ## Setting up qm (co-working workspace)
 
@@ -54,7 +68,7 @@ qm runs separately from the main Docker Compose stack. To set it up:
    - This generates signing secrets, creates `.env`, and validates the config
 5. Start qm: `cd qm-pacgate && npm exec qm -- up`
 6. Sign in at the URL printed by `setup-qm.ps1` (step 4). It is derived from
-   `QM_PUBLIC_URL`, which `setup-qm.ps1` sets to `http://<this-machine>:8181`.
+   `QM_PUBLIC_URL`, which `setup-qm.ps1` sets to `http://<this-machine>:8182`.
 
    Use **exactly** that host, even when you are sitting at the machine. The name
    resolves to this box locally too, so it works for both local and remote staff. The
@@ -73,33 +87,60 @@ qm runs separately from the main Docker Compose stack. To set it up:
 
 ## Switching models
 
-### deer-flow (research workspace)
-1. Edit `deer-flow-config.yaml` — reorder the `models` list (first entry = default)
-2. Restart: `docker compose -f compose.prod.yaml restart deer-flow`
+Use the profile command rather than editing the tracked config:
 
-### qm (co-working workspace)
-1. Edit `qm-pacgate/qm.config.jsonc` — change `MODEL_NAME`
-2. Restart: `cd qm-pacgate && npm exec qm -- down && npm exec qm -- up`
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
 
-### If a model does not fit
+The Aipc32 profile renders an ignored `deer-flow-config.aipc-32g.yaml`, so repo
+updates cannot overwrite a machine-local picker. To return to the compact
+Nemotron roster, run `.\install.ps1 -Update -ModelProfile Compact`.
 
-The shipped picker only offers models that fit a 16 GB card. Two large models
-that used to be listed (a 25 GB 30B and a 22 GB 35B) are withdrawn, as is the
-17 GB default for the API's Mid workflow tier. The reason is worth knowing: on
-an AIPC an oversized model does **not** report an error. The machine loads it,
-spills to CPU, and the run looks like a hang with no output. That is the symptom
-that made these machines look broken, and nothing in the logs says "too big".
+| Role | Model |
+|---|---|
+| Cloud master | `inkling-2-small:cloud` |
+| Cloud utility | `minimax-m3.1-flash:cloud` |
+| Cloud specialist fallback | `deepseek-v4.1-flash:1017-cloud` |
+| Local master | `qwen4:35b-a3b` |
+| Local sub | `inkling-2-mini:26b-a5b` |
+| Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| Embeddings | `nomic-embed-text:latest` |
 
-If you add a model yourself, check it first:
+Qwen4 (36 GB) and Inkling Mini (19 GB) use explicit mixed RAM/dGPU residency;
+neither is fully resident on the 16 GB card. Automatic DeerFlow utility lanes
+stay on Qwen4 so they do not add another hidden local model swap. Nemotron stays
+available as the compact fallback and pacgate workflow Mid/Low model.
+Inkling Mini's loop requires a larger visible-output budget than a tiny utility
+cap: a 300-token title probe returned empty, while the shipped 8192-token cap
+completed. Keep it as the explicit local sub, not a title/memory/summary model.
+
+OpenViking has two independent model roles:
+
+- `nomic-embed-text` is the required 768-dimensional embedding encoder. It is not
+  a chat or chunking model.
+- Qwen4 is the Aipc32 VLM/extraction model. Chunk boundaries are still produced
+  by parsers/splitters, not by a third generative model.
+
+Temperature and `top_p` are per-lane generation settings. True fine-tuning is not
+required for this roster. Do not treat generation `top_k` as RAG retrieval
+`top_k`, and do not change chunk size, retrieval `top_k`, temperature, or
+`top_p` without a fixed before/after regression corpus.
+
+To inspect the effective AIPC capacity policy:
 
 ```powershell
 # from the repo root
-.\scripts\test-aipc-capacity-fit.ps1
+.\deploy\client-bundle\render-model-profile.ps1 `
+  -OutputPath "$env:TEMP\deer-flow-aipc32.yaml"
+pwsh -File .\scripts\test-aipc-capacity-fit.ps1 `
+  -Config "$env:TEMP\deer-flow-aipc32.yaml" `
+  -VramGB 16 -SystemRamGB 32 -AllowMixedResidency -Report
 ```
 
-It reports each model's measured size against this machine's budget and says
-whether it fits. A model that does not fit will not produce an error at runtime -
-it will just be slow, or appear stuck.
+The report uses `FITS_VRAM`, `FITS_WITH_OFFLOAD`, or `OVER_CAP`. A model that is
+only offload-fit must be tested for cold-load and warm-generation latency rather
+than described as fully GPU resident.
 
 ## Smoke testing the deer-flow outputs listing
 
@@ -139,12 +180,25 @@ in place for manual inspection.
 
 ## Updating
 
-Run: `.\install.ps1 -Update`
+For the 2026-12 model migration, existing machines run once:
+
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+Subsequent updates:
+
+```powershell
+.\install.ps1 -Update
+```
 
 This pulls the latest repository content (`git pull --ff-only`), pulls new GHCR
-images and restarts containers. Your data is preserved:
+images, reconciles only missing Ollama tags, refreshes the QM deployment
+definition, and restarts/recreates affected containers. It preserves:
 - `./data/tenants/` (volume mount) — matters, documents, memory
 - Postgres data (named volume) — metadata database
+- `.env`, QM secrets, existing OpenViking root/service keys, and other machine
+  state
 
 `-Update` also repairs two generated values that older releases left wrong. Both
 are additive: an existing value is never overwritten, and no secret is touched.
@@ -162,15 +216,17 @@ renders the form and then refuses the POST.
 
 Both directions have shipped broken, which is why the value is not a detail:
 
-- An older release hardcoded `http://localhost:8181`, so anyone signing in from
-  **another computer** was redirected to their own machine and could never finish.
+- An older release hardcoded `http://localhost:8181` (the pre-0.1.18 portal port), so
+  anyone signing in from **another computer** was redirected to their own machine and
+  could never finish.
 - The `-Update` repair writes **this machine's hostname**, so an operator following the
-  installer's printed `http://localhost:8181` is now the one refused.
+  installer's printed `http://localhost:8182` is now the one refused.
 
-Measured 2026-11-10 on 0.2.34: `Origin: http://localhost:8181` → **403**;
-`Origin: http://<hostname>:8181` → **200**.
+Measured 2026-11-10 on 0.2.34 (the pre-0.1.18 topology, portal on 8181):
+`Origin: http://localhost:8181` → **403**; `Origin: http://<hostname>:8181` → **200**.
+The same rule holds on 8182.
 
-**Use the hostname form, including from this machine.** `http://<this-machine>:8181`
+**Use the hostname form, including from this machine.** `http://<this-machine>:8182`
 resolves to this box's own addresses (measured: the hostname resolves to the LAN IP,
 so a local browser reaches the same container), which means one value serves both
 local and remote staff. `localhost` only serves local users - and worse, OAuth is a
@@ -181,8 +237,8 @@ origins.
 
 ```powershell
 # deploy/client-bundle/qm-pacgate/.env
-QM_PUBLIC_URL=http://<this-machine>:8181
-cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate auth portal
+QM_PUBLIC_URL=http://<this-machine>:8182
+cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
 ```
 
 Set `localhost` here only for a deliberately single-machine install that nobody else
@@ -208,7 +264,7 @@ the portal looks alive. The failure surfaces as an **LLM error**, because the ch
 is what the user was doing; it names neither the origin nor the host, which makes it
 read as a model problem.
 
-Measured 2026-11-10 on 0.2.34, same session and same path:
+Measured 2026-11-10 on 0.2.34 (pre-0.1.18 topology, portal on 8181), same session and same path:
 
 ```
 POST <hostname>:8181/api/sessions   Origin http://<hostname>:8181  -> reaches the app
@@ -225,9 +281,12 @@ accepted - the latter would mean the one-host rule is not really being enforced.
 After `-Update`, recreate the affected services so they pick the new values up:
 
 ```powershell
-docker compose -f compose.prod.yaml up -d --force-recreate deer-flow deer-flow-frontend
-cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate auth portal core
+docker compose -f compose.prod.yaml up -d --force-recreate --no-deps deer-flow deer-flow-frontend
+cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
 ```
+
+`--no-deps` keeps the recreate scoped to the services you named; without it compose
+also recreates their `depends_on` closure.
 
 A corrected `.env` does nothing to a **running** container — it must be recreated.
 
@@ -239,7 +298,7 @@ make sure the browser origin is allowed. Both of these must be true:
 1. `GATEWAY_CORS_ORIGINS` in `.env` contains the exact address they type, e.g.
    `http://aipc-01.local:8089` and `http://aipc-01.local:8090`.
 2. `QM_PUBLIC_URL` in `qm-pacgate/.env` is the address they type, e.g.
-   `http://aipc-01.local:8181`.
+   `http://aipc-01.local:8182`.
 
 To check both at once:
 

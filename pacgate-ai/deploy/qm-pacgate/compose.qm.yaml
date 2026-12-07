@@ -69,6 +69,10 @@ services:
     env_file:
       - path: .env.secrets
         required: false
+        # Raw format is required: the scrypt hash in AUTH_PASSWORD_USERS contains
+        # $ signs, and compose would interpolate them as variable references,
+        # truncating the hash so the auth broker refuses to start.
+        format: raw
     depends_on:
       - pg
     # ISOLATION, AND WHY THIS SYSCTL IS MANDATORY.
@@ -107,12 +111,6 @@ services:
       AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
       AUTH_SIGNING_JWK: ${AUTH_SIGNING_JWK}
       AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS}
-      # Password sign-in. Without this the portal form says "Email delivery isn't
-      # configured" and the ONLY way in is an operator-run `qm admin-login`, which
-      # is unusable for a firm's staff. The hash must come from qm's own helper
-      # (plugins/auth/src/hash-password.ts) - a hand-rolled scrypt digest is
-      # rejected with "the hash for <email> was not produced by the password helper".
-      AUTH_PASSWORD_USERS: ${AUTH_PASSWORD_USERS:-}
       # Optional password accounts (<email>:<scrypt-hash>). 0.1.18 disables sign-in EMAIL
       # by default, and the portal form then says "Email delivery isn't configured" - so
       # without this, staff cannot sign in at all except via an operator-run
@@ -152,7 +150,7 @@ services:
       # (an SSRF control) and logs "resolves to a private network address" otherwise.
       # Without this every session turn fails with a bare "Connection error."
       PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434,http://pacgate-mcp:8000
-      PI_MODEL: ${PI_MODEL:-minimax-m3.1-flash:cloud}
+      PI_MODEL: ${PI_MODEL:-inkling-2-small:cloud}
       PI_DETECT_MODEL: ${PI_DETECT_MODEL:-minimax-m3.1-flash:cloud}
       PI_TITLE_MODEL: ${PI_TITLE_MODEL:-minimax-m3.1-flash:cloud}
       PI_JUDGE_MODEL: ${PI_JUDGE_MODEL:-minimax-m3.1-flash:cloud}
@@ -184,7 +182,7 @@ services:
       # publishes `ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>`, so the pin
       # below is what a client actually runs. The installer still builds a local
       # fallback for a machine that is offline.
-      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.9}
+      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.16}
       FLY_SANDBOX_APP_NAME: pacgate-sandboxes
       # nginx routes the metadata API under /pacgate/; sandbox tools follow suit.
       #
@@ -209,7 +207,7 @@ services:
       # sandbox fail 403 while the same call from deer-flow (which sends
       # OPENVIKING_SERVICE_KEY) succeeded - one lane working masked the other.
       FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY: ${OPENVIKING_SERVICE_KEY}
-      FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_SERVICE_KEY}
+      FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_API_KEY}
       FLY_RESIDENT_ENV_OPENVIKING_ACCOUNT: ${OPENVIKING_ACCOUNT}
       FLY_RESIDENT_ENV_OPENVIKING_USER: ${OPENVIKING_USER}
       FLY_RESIDENT_ENV_FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY}
@@ -288,22 +286,7 @@ services:
     restart: unless-stopped
 
   pg:
-    # Pinned by DIGEST to the pgvector/pgvector:pg16 image already on this AIPC.
-#
-# v0.3.9 pins the floating tag `0.8.1-pg16`, which cannot be pulled here:
-# docker.io is unreachable from this box (AGENTS.md, "VPN required for GitHub +
-# Docker"), so `docker compose up` fails at image resolution and the whole qm
-# stack never starts. Measured 2026-12-03.
-#
-# The substitution is safe because qm does not use pgvector at all - grepping
-# 0.1.20's source for CREATE EXTENSION / vector( returns nothing. It is a plain
-# PostgreSQL 16 server that happens to ship the extension. The local image is
-# PostgreSQL 16.16, the same major/minor as the pinned one, and its pgvector is
-# 0.8.7 (newer, not older).
-#
-# Re-pin to the upstream tag once docker.io is reachable, or when a release
-# actually starts depending on the extension.
-    image: pgvector/pgvector@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    image: pgvector/pgvector:0.8.1-pg16
     container_name: qm-pacgate-pg
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}

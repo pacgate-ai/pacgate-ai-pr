@@ -124,7 +124,7 @@ if (-not $ollamaUp) {
         if ($list -match ':cloud') { $hasCloud = $true }
     } catch { }
     if ($hasCloud) { Ok 'at least one :cloud tag is present (sign-in appears done)' }
-    else { Warn 'no :cloud tag present - run `ollama signin` before installing; the MAIN model is deepseek-v4.1-flash:cloud' }
+    else { Warn 'no :cloud tag present - run `ollama signin` before installing; the MAIN model is deepseek-v4.1-flash:1017-cloud' }
 }
 Write-Host ''
 
@@ -132,7 +132,7 @@ Write-Host ''
 Write-Host '4. .env' -ForegroundColor White
 $envPath = Join-Path $BundleDir '.env'
 if (-not (Test-Path $envPath)) {
-    Bad "no .env at $envPath - copy .env.example to .env and fill in the passwords; the installer will not create it"
+    Bad "no .env at $envPath - install.ps1 will seed one from .env.example with generated secrets; or copy .env.example to .env yourself"
 } else {
     Ok '.env exists'
     $envText = Get-Content $envPath -Raw
@@ -141,8 +141,8 @@ if (-not (Test-Path $envPath)) {
         $m = [regex]::Match($envText, "(?m)^\s*$k\s*=\s*(.*)$")
         if (-not $m.Success) { Bad "$k is missing from .env" }
         elseif ($m.Groups[1].Value.Trim() -eq '') { Bad "$k is empty in .env" }
-        elseif ($m.Groups[1].Value -match 'change-me|changeme|password|^\s*$') {
-            Bad "$k still holds a placeholder ('$($m.Groups[1].Value.Trim())') - generate a real value"
+        elseif ($m.Groups[1].Value -match 'change.?me|changeme|placeholder|example|your[-_]|xxx+|^\s*$') {
+            Bad "$k still holds a placeholder ('$($m.Groups[1].Value.Trim())') - run install.ps1 (it generates one) or set a real value"
         }
         else { Ok "$k is set and not a placeholder" }
     }
@@ -190,8 +190,9 @@ foreach ($img in $images) {
 Write-Host ''
 
 # ── 6. ports ─────────────────────────────────────────────────────────────────
-Write-Host '6. host ports the stack binds' -ForegroundColor White
-foreach ($p in @(8089, 8090, 8181, 11434)) {
+Write-Host '6. host ports the bundle binds' -ForegroundColor White
+# 8182 = qm core's public front door (8180 is core's API port); 8089/8090 = nginx/frontend.
+foreach ($p in @(8089, 8090, 8180, 8182, 11434)) {
     $inUse = $false
     try {
         $conn = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1

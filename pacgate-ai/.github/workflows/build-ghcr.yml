@@ -115,8 +115,73 @@ jobs:
         run: |
           ./scripts/detect-literal-credentials.ps1
 
+  # Runs before any image is built. The qm pin is a REPRODUCIBILITY pin, not a
+  # compatibility promise: `npm ci` in deploy/qm-pacgate gives the exact CLI the
+  # client machine gets, and the pinned CLI's shipped manifest.json names the
+  # digests of the images compose.qm.yaml must pull. Nothing else asserts that
+  # those two agree, so a bump that updated one and not the other would publish a
+  # release whose compose pulls a DIFFERENT build than the one `qm check`
+  # validated - silently, because both still resolve. A client machine would
+  # then fail the same way for everyone at once, with no local cause.
+  #
+  # -RequireManifest turns the "pinned CLI absent" skip into a failure, and the
+  # npm ci step below is why it is not a skip here. Locally the gate stays a
+  # skip, because a client AIPC is not required to have node_modules.
+  pin-coherence:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: deploy/qm-pacgate/package-lock.json
+
+      - name: Install the pinned qm CLI
+        working-directory: deploy/qm-pacgate
+        run: npm ci --no-audit --no-fund
+
+      - name: qm pin == compose digests == config (static, no live stack)
+        shell: pwsh
+        run: |
+          # -StaticOnly: the runner has no staged qm-pacgate copy and no running
+          # containers. Only Q0/Q0b are asserted here; the live checks stay a
+          # local gate. -RequireManifest makes the pinned-CLI absence a failure.
+          ./scripts/test-qm-currentness.ps1 -StaticOnly -RequireManifest
+
+  verification:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
+
+      - name: Upgrade migration rehearsal
+        shell: pwsh
+        run: |
+          ./scripts/test-upgrade-migrations.ps1
+
+      - name: Rust workspace tests and clippy ratchet
+        shell: pwsh
+        run: |
+          ./scripts/test-rust-workspace.ps1
+
   build-and-push:
-    needs: credential-guard
+    needs: [credential-guard, pin-coherence, verification]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -430,7 +495,10 @@ jobs:
         run: |
           git clone --depth 1 --branch v2.2.0 --filter=blob:none --sparse \
             https://github.com/bytedance/deer-flow.git deploy/deer-flow-src
-          git -C deploy/deer-flow-src sparse-checkout set frontend
+          # contracts/ + examples/ + skills/ are test fixtures for the frontend
+          # unit suite (tests/core/messages/*, tests/components/*); without them those
+          # tests error out with ENOENT in CI.
+          git -C deploy/deer-flow-src sparse-checkout set frontend contracts examples skills
 
       # Apply the PacGate frontend source overrides (branded UI, zh-CN strings,
       # thread hooks). build-frontend.ps1 does this locally; CI must do the
@@ -444,7 +512,37 @@ jobs:
           if [ ! -d deploy/frontend-patches/files ]; then
             echo "ERROR: deploy/frontend-patches/files missing from checkout" && exit 1
           fi
+          # Delete paths the overlay used to ship (deploy/frontend-patches/removed.txt)
+          # so a removed overlay file cannot survive in the image.
+          if [ -f deploy/frontend-patches/removed.txt ]; then
+            while IFS= read -r rel || [ -n "$rel" ]; do
+              case "$rel" in ''|\#*) continue ;; esac
+              rm -rf "deploy/deer-flow-src/frontend/$rel"
+            done < deploy/frontend-patches/removed.txt
+          fi
           cp -rv deploy/frontend-patches/files/. deploy/deer-flow-src/frontend/
+
+      # Run the overlay's unit suite BEFORE publishing, so a red gate blocks the
+      # release instead of shipping an image nobody tested. Only the overlay-
+      # owned tests run here: the upstream suite has pre-existing failures on
+      # happy-dom localStorage (see BUILD-OVERLAY.md) and we do not want to gate
+      # releases on upstream's baseline. pnpm install --frozen-lockfile proves
+      # package.json and pnpm-lock.yaml agree, which is the other CI contract.
+      - name: Install frontend dependencies (overlay lockfile)
+        working-directory: deploy/deer-flow-src/frontend
+        run: |
+          corepack enable
+          corepack install -g pnpm@10.26.2
+          pnpm install --frozen-lockfile
+
+      - name: Unit-test PacGate overlay
+        working-directory: deploy/deer-flow-src/frontend
+        run: |
+          pnpm exec rstest run \
+            tests/unit/core/streamdown \
+            tests/unit/core/models/reasoning.test.ts \
+            tests/unit/core/openui \
+            tests/unit/components/workspace/openui-fence.dom.test.tsx
 
       - name: Build & push deer-flow-frontend-pacgate
         uses: docker/build-push-action@v6

@@ -65,39 +65,6 @@ function Skip-CannotCheck($why) {
     exit 2
 }
 
-# GET a JSON document and decode it as UTF-8, whatever the server's Content-Type says.
-#
-# WHY NOT Invoke-RestMethod. Measured 2026-12-02 on this AIPC: the API answers
-# `Content-Type: application/json` with NO charset parameter, and Windows
-# PowerShell 5.1 then decodes the body as ISO-8859-1 instead of UTF-8. Every CJK
-# character becomes mojibake in the parsed object - `项目概况表` arrives as
-# `é¡¹ç®æ¦åµè¡¨` (codepoints 233,161,185,...). The strings are already wrong
-# BEFORE they are printed, so this is not a console-codepage problem and `chcp`
-# cannot fix it.
-#
-# The damage is specific and severe here: `storage_path` is a CJK filename, so the
-# on-disk assertion below looked for a path that cannot exist and reported
-# "the generated file EXISTS on disk" as FAILED on a run that had written a
-# perfectly good 3,789-byte .docx. A false red is indistinguishable from the real
-# defect this gate exists to catch, which is exactly the failure mode the CJK
-# regex comment further down was written to avoid.
-#
-# curl.exe writes raw bytes; decoding them ourselves removes the guesswork.
-function Get-JsonUtf8($url, $headers, $timeoutSec = 30) {
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("docgen-" + [guid]::NewGuid().ToString("N") + ".json")
-    try {
-        $a = @('-s', '--max-time', "$timeoutSec", '-o', $tmp, $url)
-        foreach ($k in $headers.Keys) { $a += @('-H', "${k}: $($headers[$k])") }
-        $null = & curl.exe @a 2>&1
-        if (-not (Test-Path -LiteralPath $tmp)) { return $null }
-        $bytes = [System.IO.File]::ReadAllBytes($tmp)
-        if ($bytes.Length -eq 0) { return $null }
-        return ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
-    }
-    catch { return $null }
-    finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }
-}
-
 # ── Failure-rate measurement ──────────────────────────────────────────────────
 #
 # WHY THIS IS A SEPARATE PASS. The 0.1.28 defect answered
@@ -377,7 +344,7 @@ try {
         Write-Host "         document: $($doc.name) (chose $docSource)" -ForegroundColor DarkGray
 
         $apiDoc = $null
-        try { $apiDoc = Get-JsonUtf8 "$BaseUrl/api/documents/$($doc.id)" $H 30 } catch { }
+        try { $apiDoc = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc.id)" -Method Get -Headers $H -TimeoutSec 30 } catch { }
         Check 'the created document id resolves through GET /api/documents/:id' ([bool]$apiDoc) `
             "GET /api/documents/$($doc.id) did not return a document"
         if ($apiDoc) {
@@ -392,35 +359,10 @@ try {
         # $dataRoot/$dataDir were derived before the generation ran (step 2b).
         $rel = if ($dataDir.StartsWith('/data')) { $dataDir.Substring('/data'.Length).TrimStart('/') } else { $dataDir.TrimStart('/') }
         $onDisk = Join-Path (Join-Path $dataRoot $rel) ($doc.storage_path -replace '/', '\')
-        $exists = Test-Path -LiteralPath $onDisk
-
-        # Belt and braces. The path above is rebuilt from a string that crossed an
-        # HTTP boundary; if any layer mangles a CJK byte the rebuilt path is wrong
-        # even though the file is right there. The document's own directory is
-        # ASCII (tenant/matter UUIDs), so listing it and matching on the file NAME
-        # recovers the truth without trusting the decoded prefix.
-        if (-not $exists) {
-            $docDir = Split-Path -Parent $onDisk
-            if (Test-Path -LiteralPath $docDir) {
-                $wantName = Split-Path -Leaf $onDisk
-                $hit = Get-ChildItem -LiteralPath $docDir -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -eq $wantName } | Select-Object -First 1
-                if (-not $hit) {
-                    # Last resort: the directory holds exactly one file for a
-                    # single-document run, and that is the one this gate created.
-                    $all = @(Get-ChildItem -LiteralPath $docDir -File -ErrorAction SilentlyContinue)
-                    if ($all.Count -eq 1) { $hit = $all[0] }
-                }
-                if ($hit) {
-                    Write-Host "         recovered by directory scan: $($hit.Name)" -ForegroundColor DarkGray
-                    $onDisk = $hit.FullName
-                    $exists = $true
-                }
-            }
-        }
+        $exists = Test-Path $onDisk
         Check 'the generated file EXISTS on disk' $exists "looked for $onDisk"
         if ($exists) {
-            $item = Get-Item -LiteralPath $onDisk
+            $item = Get-Item $onDisk
             Check 'the generated file is not empty' ($item.Length -gt 0) "size was $($item.Length) bytes"
             Write-Host ("         {0} bytes at {1}" -f $item.Length, $item.Name) -ForegroundColor DarkGray
 
