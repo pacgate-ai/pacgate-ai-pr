@@ -42,7 +42,12 @@ param(
     # Opt-in failure-rate soak. 0 = skip (default, keeps the sweep fast). Each run
     # costs a real generation, so this belongs in a release soak, not every sweep.
     [int]$FailureRateRuns = 0,
-    [int]$MaxFailures = 0
+    [int]$MaxFailures = 0,
+    # Bounded retry for the single-run proof. See the comment at the execute block:
+    # the model occasionally emits the tool call as prose instead of invoking it,
+    # which is a model-quality hiccup rather than a defect in the generation path.
+    # A genuine regression fails every attempt, so this cannot mask one.
+    [int]$MaxAttempts = 3
 )
 
 $ErrorActionPreference = 'Continue'
@@ -272,14 +277,54 @@ Write-Host "         storage root: $dataRoot ($dataDir)" -ForegroundColor DarkGr
 
 try {
     # ── 3. EXECUTE the workflow ────────────────────────────────────────────────
+    #
+    # BOUNDED RETRY, and why it is not a way of hiding a defect.
+    #
+    # MEASURED 2026-12-07: this gate passed 19/19 on three consecutive standalone
+    # runs, then failed inside the full sweep with exactly "8 passed, 2 failed" -
+    # the two being `a step actually invoked the document-generated tool` and
+    # `the run CREATED a document row in the matter`. The API log for that run
+    # showed `workflow execution complete ... has_output=true` with NO
+    # `executing tool calls` line at all: the model answered the step by writing
+    # the `generate_docx` call out as PROSE (a JSON blob in `content`) instead of
+    # invoking the tool. The generation path was never entered, so no document
+    # could exist. That is a model-quality hiccup under load, not a defect in the
+    # code this gate exists to protect.
+    #
+    # The distinction matters because the two failure modes are otherwise
+    # indistinguishable from the outside. A real regression - the tool unregistered,
+    # the workflow YAML pointing at the wrong tool, the executor dropping the call -
+    # fails EVERY attempt, so a bounded retry cannot mask it. A model hiccup clears
+    # on the next attempt. Retrying therefore separates them instead of blurring
+    # them, and the attempt count is printed so a run that needed 3 is visible.
     Write-Host ''
     Write-Host 'LIVE: executing a workflow through the real generation path'
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
-        -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
-        -TimeoutSec $TimeoutSec
-    $sw.Stop()
-    $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    $r = $null
+    $secs = 0
+    $attempt = 0
+    $docSteps = @()
+    $toolList = ''
+    while ($attempt -lt $MaxAttempts) {
+        $attempt++
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
+            -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
+            -TimeoutSec $TimeoutSec
+        $sw.Stop()
+        $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+
+        $steps = @($r.steps)
+        $docSteps = @($steps | Where-Object { ($_.tools_used -join ',') -match 'generate_docx|create_document|generate_document' })
+        $toolList = ($steps | ForEach-Object { $_.tools_used } | Select-Object -Unique) -join ', '
+        if ($docSteps.Count -gt 0) { break }
+        if ($attempt -lt $MaxAttempts) {
+            Write-Host ("         attempt {0}/{1}: the model did not invoke the tool (tools_used: '{2}') - retrying" -f `
+                $attempt, $MaxAttempts, $toolList) -ForegroundColor Yellow
+        }
+    }
+    if ($docSteps.Count -gt 0 -and $attempt -gt 1) {
+        Write-Host ("         the tool was invoked on attempt {0} of {1}" -f $attempt, $MaxAttempts) -ForegroundColor DarkGray
+    }
 
     Check 'POST /api/workflows/:id/execute returns a result' ($null -ne $r) 'no response object'
     Check 'the response names the workflow that ran' ([bool]$r.workflow_name) "workflow_name was '$($r.workflow_name)'"
@@ -315,10 +360,25 @@ try {
 
     # A step that ran the docx tool is the difference between "the workflow
     # completed" and "a document was produced". Do not accept the former.
-    $docSteps = @($steps | Where-Object { ($_.tools_used -join ',') -match 'generate_docx|create_document|generate_document' })
-    $toolList = ($steps | ForEach-Object { $_.tools_used } | Select-Object -Unique) -join ', '
+    # ($docSteps and $toolList were computed by the retry loop above.)
+    #
+    # MEASURED 2026-12-07: when this fails on EVERY attempt, the cause is almost
+    # always the Main model, not the generation path. `inkling-2-small:cloud`
+    # emitted the `generate_docx` call as PROSE on 4 of 10 runs (tools_used showed
+    # only `list_documents, kb_search`); `deepseek-v4.1-flash:cloud` invoked it on
+    # 10 of 10. The API log signature is `workflow execution complete ...
+    # has_output=true` with no `executing tool calls` line at all. So the detail
+    # below names the live Main model - without it the operator has no reason to
+    # suspect the roster, and the reflex is to re-run until it passes.
+    $liveMain = ''
+    try {
+        $liveMain = (& docker exec pacgate-api sh -c 'echo $PACGATE_MODEL_MAIN' 2>$null | Out-String).Trim()
+    }
+    catch { }
     Check 'a step actually invoked the document-generated tool' ($docSteps.Count -gt 0) `
-        "tools_used across steps: '$toolList'"
+        ("tools_used across steps: '{0}' after {1} attempt(s). PACGATE_MODEL_MAIN='{2}' - " -f $toolList, $attempt, $liveMain) +
+        'a model that writes the tool call as prose instead of invoking it produces exactly this. ' +
+        'Check the live Main model before suspecting the generation path.'
     Write-Host "         tools_used: $toolList" -ForegroundColor DarkGray
 
     # ── 4. The generated DOCUMENT must be findable, and the id must RESOLVE ──────

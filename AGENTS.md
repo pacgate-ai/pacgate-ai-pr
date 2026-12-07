@@ -351,6 +351,21 @@ git rev-parse "${newRoot}:pacgate-ai"   # must equal: git rev-parse "v0.2.3^{tre
      then recreate. The error is masked by a logger filter in
      `openviking_cli/utils/logger.py` that rewrites any `uvicorn.error` traceback
      to `asgi runtime failed` — patch that filter out to see the real cause.
+  3. **`PACGATE_MODEL_MAIN` must stay `deepseek-v4.1-flash:cloud`.** Measured
+     2026-12-07: `inkling-2-small:cloud` emits the `generate_docx` tool call as
+     **prose** instead of invoking it on **4 of 10** runs, so
+     `test-document-generation-e2e.ps1` fails with `8 passed, 2 failed`
+     (`a step actually invoked the document-generated tool` +
+     `the run CREATED a document row in the matter`). `deepseek-v4.1-flash:cloud`
+     invoked it on **10 of 10**. The API-log signature is
+     `workflow execution complete … has_output=true` with **no**
+     `executing tool calls` line at all — the generation path was never entered.
+     This is a model-quality property, not a code defect, and it is invisible to
+     `test-model-role-roster.ps1` because that gate only reads the code/compose
+     **fallbacks**, never the live `.env`. The gate now prints the live
+     `PACGATE_MODEL_MAIN` in its failure detail for exactly this reason.
+     `inkling-2-small:cloud` remains the correct *fallback* in
+     `pacgate-core/src/lib.rs` and both compose files — do not "fix" those.
 
 ### 2. Pull the pinned images and recreate
 
