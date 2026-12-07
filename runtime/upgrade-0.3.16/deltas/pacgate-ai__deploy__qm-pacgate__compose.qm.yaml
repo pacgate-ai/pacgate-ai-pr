@@ -1,0 +1,329 @@
+# qm 0.1.20 deployment - the two-service topology.
+#
+# 2026-11-27: bumped 0.1.19 -> 0.1.20 (upstream dist-tag `next`; `latest` is still
+# 0.1.18). 0.1.20 is a FEATURE release, not a patch - 179 files vs 176, with a new
+# dist/src/frontmatter module and changed sandbox-layer, docker backend, aws backend
+# and cli. The material change is SKILL FRONTMATTER PARSING: the inline hand-rolled
+# YAML reader (stripSkillQuotes / skillIndent / a literal-block accumulator) was
+# replaced by parseFrontmatter() backed by a new `yaml` dependency, which also adds
+# FrontmatterFenceError. We ship 30+ skills under deer-flow-skills, so this release
+# is about how OUR skill files are read, not a cosmetic bump.
+#
+# Digests moved (all three, as in every qm release):
+#   core           fd3482d2... -> a64d18cc...
+#   sandbox-base   4ddeeb8e... -> 7c5d764f...
+# The registry publishes both as tags named `sha256-<hex>`; the bare `sha256:<hex>`
+# reference resolves only when the request carries an image-manifest Accept type,
+# which is why a naive HEAD without Accept reports a false 404.
+#
+# Previous bump (2026-11-24) for the record: 0.1.18 -> 0.1.19 was a patch (151 of 153
+# dist files identical), removing PI_DETECT_MODEL from the Fly.io env allowlist. That
+# key is left in our config: it is inert upstream and removing it would widen the diff.
+#
+# WHY THIS FILE CHANGED SHAPE (2026-11-23)
+#
+# 0.1.18 was a re-architecture, not a version bump: the topology collapsed 5 services to 2.
+# "web-ui", "portal" and "admin" are no longer services - core now serves the public sign-in
+# front door, the browser UI and the operator settings at /settings. "auth" survives as the
+# in-core sign-in broker. The digests below are the ones the pinned CLI's manifest.json
+# publishes; keep them in step with `deploy/qm-pacgate/node_modules/@yc-software/qm/manifest.json`.
+#
+# patch/local-sandbox.ts is BACK, for a different job. QM_CORE_CONTAINER did replace its
+# original one (reaching the sandbox by DNS name and attaching core to its network), and
+# `patch/pi-models.ts` is still genuinely gone (a runtime CUSTOM PROVIDER replaced it).
+# But deleting the file also deleted the only code that read FLY_RESIDENT_ENV_*, and
+# upstream never had one: `docker run` in 0.1.18 passes no -e flags, so a sandbox got no
+# credentials and every pacgate-qm call failed "PACGATE_API_URL is required". The file
+# now carries upstream's body plus a forwarding block in provision(). See the mount
+# comment and DEFECT-qm-sandbox-has-no-credentials.md.
+# See deploy/qm-pacgate/migration-0.1.18/MIGRATION-SPIKE.md.
+#
+# MAILPIT IS GONE. Sign-in email is disabled by default in 0.1.18 and `qm admin-login` prints
+# a single-use admin link, so the SMTP catcher and its wiring are no longer required.
+#
+# What is still hand-maintained on purpose: the docker-socket mount and the static docker CLI
+# (handbook 7.4). Upstream's local sandbox backend shells the docker CLI from inside core, and
+# the Alpine core image ships neither the binary nor the socket. RW socket = host-root
+# equivalent; acceptable on the single-firm AIPC deployment model, NOT for shared hosts.
+#
+# Do NOT run `qm up` against this directory; it would fight this file over the same volumes
+# and network. `qm up` is also currently broken on Windows (its which() helper shells
+# /bin/sh), which is why this file - not the CLI - is the launcher.
+
+name: qm-pacgate
+
+services:
+  core:
+    image: ghcr.io/yc-software/qm/core@sha256:a64d18cc72fa8d0f7af295e5e502a62e5ed5a406f2deee59351b4a51f76ac75b
+    container_name: qm-pacgate-core
+    user: node
+    # Docker access for the socket mount: on Docker Desktop the socket is root:root
+    # mode 660 and there is no docker gid to join, so access is granted by joining
+    # the root group. The node user's other groups are untouched.
+    group_add:
+      - "0"
+    # Password-account hashes are supplied here, NOT in .env: a scrypt hash contains
+    # `$` separators, and compose interpolates `$15`/`$8`/`$salt` in an `environment:`
+    # value, silently truncating the hash so qm rejects it with the misleading
+    # "not produced by the password helper". env_file passes bytes through unexpanded.
+    env_file:
+      - path: .env.secrets
+        required: false
+    depends_on:
+      - pg
+    # ISOLATION, AND WHY THIS SYSCTL IS MANDATORY.
+    #
+    # With SANDBOX_BACKEND=local, core does not proxy to the sandbox - it JOINS the
+    # sandbox's private network (`docker network connect <sbx-net> qm-pacgate-core`)
+    # so a tool call reaches the sandbox by container DNS. That means core sits on
+    # TWO networks at once: `qm-pacgate` (pg, the public front door) and the
+    # sandbox's own. If ip_forward is 1, core becomes a ROUTER between them, and
+    # untrusted sandbox code could reach pg and everything else on the qm network.
+    #
+    # The shipped launcher enforces this itself. local-sandbox.ts preflight execs
+    # `cat /proc/sys/net/ipv4/ip_forward` inside core and refuses to provision on
+    # anything but "0":
+    #     local sandboxes require net.ipv4.ip_forward=0 in the core container: 1
+    # That error is swallowed by the orchestrator, so the symptom is not a red gate
+    # but a qm stack with NO sandbox at all - `docker ps --filter name=qm-` shows
+    # only core and pg, and every exec tool is dead. Measured on this box: three
+    # occurrences of that line, last sandbox exited 255 after running for 4 days.
+    #
+    # Setting it here rather than inside the container is deliberate: /proc/sys is
+    # read-only in the container's mount namespace, and `docker exec ... sysctl -w`
+    # does not survive a recreate. net.ipv4.ip_forward is a safe-list sysctl
+    # (namespaced, non-global) so Docker accepts it without CAP_SYS_ADMIN or
+    # --privileged - verified 2026-11-29 with an unprivileged alpine container.
+    sysctls:
+      net.ipv4.ip_forward: 0
+    environment:
+      CORE_SIGNING_SECRET: ${CORE_SIGNING_SECRET}
+      CAPABILITY_SECRET: ${CAPABILITY_SECRET}
+      CONNECTOR_SECRET_KEY: ${CONNECTOR_SECRET_KEY}
+      SKILL_SIGNING_SECRET: ${SKILL_SIGNING_SECRET}
+      PORTAL_IDENTITY_SECRET: ${PORTAL_IDENTITY_SECRET}
+      PORTAL_SESSION_SECRET: ${PORTAL_SESSION_SECRET}
+      AUTH_CLIENT_SECRET: ${AUTH_CLIENT_SECRET}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      AUTH_SIGNING_JWK: ${AUTH_SIGNING_JWK}
+      AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS}
+      # Password sign-in. Without this the portal form says "Email delivery isn't
+      # configured" and the ONLY way in is an operator-run `qm admin-login`, which
+      # is unusable for a firm's staff. The hash must come from qm's own helper
+      # (plugins/auth/src/hash-password.ts) - a hand-rolled scrypt digest is
+      # rejected with "the hash for <email> was not produced by the password helper".
+      AUTH_PASSWORD_USERS: ${AUTH_PASSWORD_USERS:-}
+      # Optional password accounts (<email>:<scrypt-hash>). 0.1.18 disables sign-in EMAIL
+      # by default, and the portal form then says "Email delivery isn't configured" - so
+      # without this, staff cannot sign in at all except via an operator-run
+      # `qm admin-login`. Generate entries with new-password-user.ps1, which uses qm's own
+      # hash helper (a hand-rolled scrypt digest is rejected).
+      # Sign-in email is disabled by default; this key is still REQUIRED by config
+      # validation even so. AUTH_BRAND_NAME keeps the branded sign-in page.
+      AUTH_EMAIL_TRANSPORT: smtp
+      AUTH_BRAND_NAME: PacGate
+      # EMBEDDED AUTH BROKER. Without these, /auth/login redirects to SLACK's OIDC
+      # endpoint with an EMPTY client_id (portal/src/index.ts:169 defaults
+      # OIDC_AUTH_ENDPOINT to slack.com when unset) and sign-in cannot proceed.
+      # AUTH_EMBEDDED=1 runs the broker INSIDE core on 127.0.0.1:8099 - the separate
+      # `auth` container no longer exists in 0.1.18.
+      AUTH_EMBEDDED: "1"
+      AUTH_BROKER_UPSTREAM: http://127.0.0.1:8099
+      AUTH_BROKER_PREFIX: /idp
+      AUTH_ISSUER: ${QM_PUBLIC_URL:-http://localhost:8182}/idp
+      AUTH_CLIENT_ID: qm-portal
+      AUTH_REDIRECT_URI: ${QM_PUBLIC_URL:-http://localhost:8182}/auth/callback
+      OIDC_CLIENT_ID: qm-portal
+      OIDC_CLIENT_SECRET: ${AUTH_CLIENT_SECRET}
+      OIDC_ISSUER: ${QM_PUBLIC_URL:-http://localhost:8182}/idp
+      OIDC_AUTH_ENDPOINT: ${QM_PUBLIC_URL:-http://localhost:8182}/idp/authorize
+      OIDC_TOKEN_ENDPOINT: http://127.0.0.1:8099/token
+      OIDC_USERINFO_ENDPOINT: http://127.0.0.1:8099/userinfo
+      OIDC_JWKS_URI: http://127.0.0.1:8099/.well-known/jwks.json
+      OIDC_SCOPES: "openid email"
+      OIDC_PRINCIPAL_CLAIM: email
+
+      # Model lane. The provider endpoint is OpenAI-compatible; Ollama serves it.
+      # MODEL_BASE_URL was renamed OPENAI_BASE_URL in 0.1.18.
+      MODEL_PROVIDER: openai
+      OPENAI_BASE_URL: http://host.docker.internal:11434/v1
+      OPENAI_API_KEY: ${MODEL_API_KEY:-ollama-local}
+      # REQUIRED: 0.1.18 refuses a custom provider whose baseUrl is a private address
+      # (an SSRF control) and logs "resolves to a private network address" otherwise.
+      # Without this every session turn fails with a bare "Connection error."
+      PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434,http://pacgate-mcp:8000
+      PI_MODEL: ${PI_MODEL:-minimax-m3.1-flash:cloud}
+      PI_DETECT_MODEL: ${PI_DETECT_MODEL:-minimax-m3.1-flash:cloud}
+      PI_TITLE_MODEL: ${PI_TITLE_MODEL:-minimax-m3.1-flash:cloud}
+      PI_JUDGE_MODEL: ${PI_JUDGE_MODEL:-minimax-m3.1-flash:cloud}
+      ADMIN_GRANTS: ${ADMIN_GRANTS}
+      ORG_ID: pacgate
+      NODE_ENV: development
+      PORT: 8080
+      # basePort + 2 is core's public front door in 0.1.18 (the portal's old slot).
+      PUBLIC_PORT: "8000"
+      DATA_DIR: /data
+      RUN_STORE: postgres
+      SESSION_STORE: postgres
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@pg:5432/qm
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8182}
+      PUBLIC_WEB_URL: ${QM_PUBLIC_URL:-http://localhost:8182}
+      WEB_UI_PUBLIC_URL: ${QM_PUBLIC_URL:-http://localhost:8182}
+      # Sandbox. QM_CORE_CONTAINER lets upstream reach the sandbox by container DNS and
+      # attach core to the sandbox network, instead of dialling 127.0.0.1:<published port>
+      # (which inside a container is core itself). It does NOT carry credentials - the
+      # patch/local-sandbox.ts mount below does that, because upstream passes no env.
+      SANDBOX_BACKEND: local
+      QM_CORE_CONTAINER: qm-pacgate-core
+      DEPLOYMENT_LAYER: /layer
+      # The local backend boots this image for the exec daemon.
+      #
+      # IT IS PUBLISHED BY CI NOW. It used to be a machine-local tag built by
+      # `setup-qm.ps1`, which meant a fresh AIPC had to compile it before its
+      # first sandbox call and no other machine could pull it. `build-ghcr.yml`
+      # publishes `ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>`, so the pin
+      # below is what a client actually runs. The installer still builds a local
+      # fallback for a machine that is offline.
+      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.9}
+      FLY_SANDBOX_APP_NAME: pacgate-sandboxes
+      # nginx routes the metadata API under /pacgate/; sandbox tools follow suit.
+      #
+      # FROM 0.1.18 THE `sandbox` CONFIG BLOCK IS GONE, so the secrets and URLs the sandbox
+      # tools need live here as FLY_RESIDENT_ENV_* variables instead. Do not delete these when
+      # tidying the retired block: verify-surviving-components.ps1 asserts every
+      # OPENVIKING_*_API_KEY stays wired, and audit-qm-bootstrap.ps1 asserts the host-port
+      # coupling to 8089/1933 still exists. Both caught their removal once already.
+      FLY_RESIDENT_ENV_PACGATE_API_URL: http://host.docker.internal:8089/pacgate
+      FLY_RESIDENT_ENV_PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
+      FLY_RESIDENT_ENV_PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
+      FLY_RESIDENT_ENV_OPENVIKING_URL: http://host.docker.internal:1933
+      # /mcp authenticates with a USER/SERVICE key, NOT the ROOT key.
+      #
+      # OpenViking 0.5.x answers the ROOT key with HTTP 403 on every data API:
+      #   "ROOT API keys cannot access tenant-scoped data APIs in api_key mode.
+      #    Use a user/admin API key for data access..."
+      # Measured 2026-11-29 from both qm-pacgate-core and a sandbox container:
+      # ROOT -> 403, OPENVIKING_SERVICE_KEY -> 200. The sandbox bridge reads
+      # OPENVIKING_ROOT_API_KEY by name, so it is fed the SERVICE key here.
+      # Feeding it the root key made every ov-search / ov-remember in a qm
+      # sandbox fail 403 while the same call from deer-flow (which sends
+      # OPENVIKING_SERVICE_KEY) succeeded - one lane working masked the other.
+      FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY: ${OPENVIKING_SERVICE_KEY}
+      FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_SERVICE_KEY}
+      FLY_RESIDENT_ENV_OPENVIKING_ACCOUNT: ${OPENVIKING_ACCOUNT}
+      FLY_RESIDENT_ENV_OPENVIKING_USER: ${OPENVIKING_USER}
+      FLY_RESIDENT_ENV_FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY}
+    volumes:
+      - ./sandbox/skills:/layer/skills:ro
+      - ./sandbox/tools:/layer/tools:ro
+      # The static docker CLI + the host daemon socket (handbook 7.4). Client binary
+      # ONLY - dockerd/runc are deliberately NOT mounted; this container must never
+      # run a daemon.
+      - ./patch/docker-cli/docker:/usr/local/bin/docker:ro
+      # Pacgate: give a sandbox the credentials its tools need.
+      #
+      # `patch/local-sandbox.ts` is a thin superset of the file baked into the image:
+      # upstream's copy plus a block in provision() that forwards FLY_RESIDENT_ENV_*
+      # into the handle every exec path reads. Nothing in upstream 0.1.18 reads that
+      # prefix, so without this the container is created with no -e flags at all and
+      # every pacgate-qm call dies with "PACGATE_API_URL is required" while the stack
+      # looks healthy.
+      #
+      # Regenerate it whenever the qm pin moves:
+      #   docker cp <new-core>:/app/src/sandbox/local-sandbox.ts deploy/qm-pacgate/patch/local-sandbox.ts
+      #   then re-apply the "Pacgate: forward the deployment's sandbox credentials" block.
+      # audit-qm-bootstrap.ps1 §3c fails if this mount or that block goes missing.
+      - ./patch/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - qm-pacgate-coredata:/data
+    ports:
+      - "${QM_CORE_PORT:-8180}:8080"
+      - "${QM_PUBLIC_PORT:-8182}:8000"
+    restart: unless-stopped
+
+  # ── Sandbox viewer ─────────────────────────────────────────────────────────
+  #
+  # WHY THIS EXISTS. A sandbox is created per turn by core and carries NO compose
+  # label, so `docker compose ps` can never show it and an operator reading this
+  # stack sees only core + pg - which reads as "the sandbox is missing". It was
+  # reported that way on 2026-11-29 while a sandbox was running.
+  #
+  # WHY IT IS NOT THE SANDBOX ITSELF. A compose service would join this project's
+  # default network (`qm-pacgate`, alongside pg), because compose has no way to put
+  # one service on a private network created later at runtime. Measured on a live
+  # sandbox: it cannot even RESOLVE `qm-pacgate-pg` today (gaierror), and that is the
+  # isolation that lets core hand untrusted sandbox code a docker socket and machine
+  # credentials. Putting untrusted code on `qm-pacgate` would remove it.
+  #
+  # WHY IT IS SAFE. It runs the same static CLI core already mounts, over the same
+  # socket, and does nothing but `docker ps`. It IS on `qm-pacgate` (a compose
+  # service cannot avoid the default network), which is the same network as pg - so
+  # the safety case rests on this being OUR TWO LINES OF SHELL, never untrusted
+  # input. That is the whole difference from the sandbox: an agent's bash runs in the
+  # sandbox; nothing a user types reaches this container.
+  #
+  # Deliberately NOT wired into install health checks: it is a convenience view, and
+  # a viewer that fails must never be mistaken for a broken sandbox lane.
+  sandbox-view:
+    image: ${SANDBOX_VIEW_IMAGE:-alpine:3.20}
+    # NOT `qm-pacgate-*`. install.ps1 derives the expected qm container count by
+    # filtering `name=qm-pacgate-`, so naming this viewer into that prefix would
+    # inflate the count and quietly mask a core/pg that failed to start.
+    container_name: qm-sandbox-view
+    profiles: ["view"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "qm sandboxes (label qm.sandbox=1). These are created per turn by core"
+        echo "and are NOT members of this compose stack - that is by design."
+        echo ""
+        while true; do
+          docker ps -a --filter label=qm.sandbox=1 \
+            --format 'table {{.Names}}\t{{.Label "qm.scope"}}\t{{.Status}}'
+          sleep 15
+        done
+    volumes:
+      - ./patch/docker-cli/docker:/usr/local/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  pg:
+    # Pinned by DIGEST to the pgvector/pgvector:pg16 image already on this AIPC.
+#
+# v0.3.9 pins the floating tag `0.8.1-pg16`, which cannot be pulled here:
+# docker.io is unreachable from this box (AGENTS.md, "VPN required for GitHub +
+# Docker"), so `docker compose up` fails at image resolution and the whole qm
+# stack never starts. Measured 2026-12-03.
+#
+# The substitution is safe because qm does not use pgvector at all - grepping
+# 0.1.20's source for CREATE EXTENSION / vector( returns nothing. It is a plain
+# PostgreSQL 16 server that happens to ship the extension. The local image is
+# PostgreSQL 16.16, the same major/minor as the pinned one, and its pgvector is
+# 0.8.7 (newer, not older).
+#
+# Re-pin to the upstream tag once docker.io is reachable, or when a release
+# actually starts depending on the extension.
+    image: pgvector/pgvector@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    container_name: qm-pacgate-pg
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: qm
+    volumes:
+      - qm-pacgate-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  qm-pacgate-coredata:
+    name: qm-pacgate-coredata
+    external: true
+  qm-pacgate-pgdata:
+    name: qm-pacgate-pgdata
+    external: true
+
+networks:
+  default:
+    name: qm-pacgate
+    external: true
+
+
+

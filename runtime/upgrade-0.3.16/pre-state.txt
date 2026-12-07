@@ -1,0 +1,44 @@
+334673904871d0368af795aefab1fea5611f982d
+odysseus-odysseus-1|ghcr.io/jzkk720/odysseus:main|Up 14 hours
+dockhand|fnsys/dockhand:latest|Up 14 hours (healthy)
+qm-pacgate-core|a64d18cc72fa|Up 14 hours
+openviking|ghcr.io/jzkk720/openviking-postgres:0.3.9|Up 14 hours (healthy)
+qm-pacgate-pg|484e838076e0|Up 14 hours
+deer-flow|ghcr.io/jzkk720/deer-flow-pacgate:0.3.9|Up 14 hours (healthy)
+deer-flow-frontend|ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.9|Up 14 hours (healthy)
+ocr-service|ghcr.io/jzkk720/ocr-service:0.3.9|Up 14 hours (healthy)
+pacgate-mcp|ghcr.io/jzkk720/pacgate-mcp:0.3.9|Up 14 hours (healthy)
+pacgate-api|ghcr.io/jzkk720/pacgate-api:0.3.9|Up 14 hours (healthy)
+odysseus-ntfy-1|binwiederhier/ntfy|Up 14 hours
+cloudflare|cloudflare/cloudflared:latest|Up 14 hours
+open-webui|ghcr.io/open-webui/open-webui:main|Up 14 hours (healthy)
+pacgate-db|pgvector/pgvector:pg16|Up 14 hours (healthy)
+pacgate-nginx|nginx:1.27-alpine|Up 14 hours (healthy)
+odysseus-searxng-1|searxng/searxng:2026.5.31-7159b8aed|Up 14 hours (healthy)
+odysseus-chromadb-1|chromadb/chroma:latest|Up 14 hours
+documents,291
+kb_chunks,5603
+matters,65
+users,5
+audit_log,2821
+tenants,2
+sanitized,57
+pending,233
+blocked,1
+audit_log
+document_extractions
+document_lineage
+document_spans
+documents
+entity_links
+kb_chunks
+matters
+ov_accounts
+ov_accounts_credentials
+ov_accounts_group_members
+ov_accounts_groups
+ov_accounts_users
+redaction_ledger_rows
+sanitizer_jobs
+tenants
+users
