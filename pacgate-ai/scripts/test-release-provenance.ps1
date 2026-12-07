@@ -352,6 +352,27 @@ if (-not $resolved) {
     Exit-NotYetAssertable "published revision label '$builtRev' does not resolve to a commit in this clone (label present but truncated/unknown), so the tag-to-artifact file diff cannot be computed."
 }
 
+# UNRELATED HISTORIES (added 2026-12-07).
+#
+# This gate diffs `$resolved..HEAD` and treats every changed file as a change made
+# AFTER the release was built. That is only meaningful when the published revision
+# is an ANCESTOR of HEAD. In this monorepo it is not: `pacgate-ai/` is a subtree
+# adopted by index swap from a repo whose history is unrelated to this one, so
+# `git merge-base --is-ancestor <rev> HEAD` is false and the diff reports EVERY
+# file in both trees (measured: 2434 files, 1084 of them "image-affecting").
+#
+# Reporting that as a provenance defect is wrong - nothing was rebuilt, and the
+# images still carry the tag's revision label (verified separately by
+# test-stack-version-coherence.ps1, which compares the running digest against the
+# tag). So this is CANNOT CHECK, not a failure: the comparison is undefined here,
+# not violated.
+$isAncestor = $false
+& git merge-base --is-ancestor $resolved HEAD 2>$null
+if ($LASTEXITCODE -eq 0) { $isAncestor = $true }
+if (-not $isAncestor) {
+    Exit-NotYetAssertable "published revision '$builtRev' is not an ancestor of HEAD (the pacgate-ai subtree was adopted from an unrelated history), so a '$builtRev..HEAD' diff compares two unrelated trees and cannot say what changed after the build. The images' revision labels are verified by test-stack-version-coherence.ps1 instead."
+}
+
 # THE TAG MUST POINT AT THE COMMIT THE IMAGES WERE BUILT FROM.
 #
 # This assertion was MISSING, and its absence made the file's own headline claim
