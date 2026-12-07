@@ -235,12 +235,13 @@ git rev-parse "${newRoot}:pacgate-ai"   # must equal: git rev-parse "v0.2.3^{tre
   |---|---|
   | `deploy/client-bundle/deer-flow-config.yaml` | the whole `subagents:` block (10 A-series agents pinned to LOCAL model keys) |
   | `deploy/client-bundle/patches/deer-flow-agent.py` | `_resolve_subagent_enabled()` + both call sites |
-  | `deploy/client-bundle/patches/deer-flow-memory-updater.py` | **new file** — not in upstream at all |
   | `deploy/client-bundle/patches/deer-flow-prompt.py` | the sanitization/409 block |
-  | `deploy/client-bundle/compose.bundle.yaml` | the `deer-flow-memory-updater.py` mount |
-  | `deploy/client-bundle/compose.prod.yaml` | the same mount (A5 parity — see below) |
 
-  `scripts/test-memory-lane.ps1` also carries two local PS 5.1 fixes.
+  > **Correction (2026-12-07, v0.3.16).** Earlier revisions of this file listed
+  > `deploy/client-bundle/patches/deer-flow-memory-updater.py` as a new local file
+  > plus a mount for it in both compose files. **It does not exist** and neither
+  > does the mount. `scripts/test-memory-lane.ps1` is the memory gate; it carries
+  > two local PS 5.1 fixes.
 
 - **Also re-apply the 2026-10-30 MCP-path + Playbook deltas.** Full detail:
   `runtime/AUDIT-2026-10-30-mcp-skills-nda.md`. A swap WILL revert them:
@@ -271,13 +272,29 @@ git rev-parse "${newRoot}:pacgate-ai"   # must equal: git rev-parse "v0.2.3^{tre
 
   | File | What must survive |
   |---|---|
-  | `deploy/client-bundle/patches/deer-flow-run-recursion-cap.py` | the **FLOOR** — `_PACGATE_MIN_RECURSION_LIMIT` (default 2000, `DEERFLOW_MIN_RECURSION_LIMIT`). Without it a client's `recursion_limit: 1000` is binding and the run dies at the wall |
   | `deploy/client-bundle/patches/deer-flow-worker.py` | `_recursion_exhaustion_message()` — turns the raw LangGraph text into an actionable message naming the recoverable partial deliverable |
   | `deploy/pacgate-mcp/server.py` | `pacgate_web_search` / `pacgate_web_scrape` (Firecrawl). This file is bind-mounted at `/app/server.py`, so a stale copy deletes both tools |
   | `deploy/client-bundle/patches/deer-flow-file-conversion.py` | **new file** — strips pymupdf4llm's `<mark>`/`<br>` from heading titles before they reach the prompt |
   | `deploy/pacgate-pins/pymupdf4llm.constraints.txt` | **new file** — pins the pymupdf4llm install in the image Dockerfile |
-  | `scripts/run-all-checks.ps1` | the four gate registrations: `test-run-recursion-cap`, `test-chat-artifact-durability`, `test-pdf-outline-extraction`, `test-firecrawl-wiring` |
-  | `scripts/audit-deer-flow-patches.ps1` | the `deer-flow-run-recursion-cap.py` → `backend/app/gateway/services.py` mapping |
+  | `scripts/run-all-checks.ps1` | the three gate registrations: `test-chat-artifact-durability`, `test-pdf-outline-extraction`, `test-firecrawl-wiring` |
+
+  > **Correction (2026-12-07, v0.3.16).** Earlier revisions of this file listed
+  > `deploy/client-bundle/patches/deer-flow-run-recursion-cap.py` and its
+  > `_PACGATE_MIN_RECURSION_LIMIT` floor, plus a
+  > `scripts/audit-deer-flow-patches.ps1` mapping and a
+  > `test-run-recursion-cap` gate registration for it. **None of that exists any
+  > more.** 0.3.16 deleted the patch: the budget now lives in
+  > `deploy/client-bundle/deer-flow-config.yaml` as `recursion_limit: 2000` /
+  > `max_recursion_limit: 4000`, and upstream's own
+  > `_resolve_gateway_recursion_limits()` / `_clamp_recursion_limit()` in
+  > `backend/app/gateway/services.py` enforce it. There is **no floor** — a client
+  > asking for 50 gets 50 — which is safe only because the UI omits the key
+  > entirely (see the `do NOT pin a client-side recursion budget` hunk in
+  > `deploy/frontend-patches/files/src/core/threads/hooks.ts`).
+  > The live contract is pinned by upstream's `scripts/test-recursion-budget.ps1`
+  > (registered in `run-all-checks.ps1`, 18 assertions). The local
+  > `scripts/test-run-recursion-cap.ps1` was retired; its pre-sync blob is
+  > archived at `runtime/upgrade-0.3.16/retired-test-run-recursion-cap.ps1`.
 
   **Verify a bind-mounted patch is not stale** — this is the check that matters,
   and blob SHAs alone do not catch it:
@@ -301,6 +318,39 @@ git rev-parse "${newRoot}:pacgate-ai"   # must equal: git rev-parse "v0.2.3^{tre
   **A mount must go in BOTH compose files.** `test-workflow-compose-wiring.ps1` A5
   asserts patch-mount parity, and `install.ps1` uses `compose.prod.yaml` — a
   bundle-only mount leaves the fix absent on the deployment path.
+
+- **v0.3.16 (2026-12-07) — what this swap actually changed.** Recorded because the
+  shape differed from every earlier sync in two ways that will bite again.
+
+  | Area | State after the swap |
+  |---|---|
+  | Local-only files | **92**, disjoint from both the v0.3.16 tree and the 14 content deltas. Restored via `git add --pathspec-from-file` from `runtime/upgrade-0.3.16/local-only-manifest.txt`. |
+  | Content deltas vs v0.3.9 | **14**. Six needed a real 3-way merge (compose.bundle, compose.prod, install.ps1, setup-qm.ps1, compose.qm, smoke-full-stack); eight were verbatim re-applies. |
+  | Verbatim re-applies | `test-document-generation-e2e.ps1`, `test-workflow-compose-wiring.ps1`, `test-workflow-namespace.ps1`, `verify-surviving-components.ps1`, and the 3 Rust files (`extract.rs`, `sanitize.rs`, `ingest.rs`). Upstream never touched any of them between 0.3.9 and 0.3.16. |
+  | Adopted from upstream, NOT preserved | `setup-qm.ps1` (upstream is already at 8182 — our pre-sync copy was the stale 8181 one, and its OpenViking account defaults are inert because the live `.env` sets them explicitly); `smoke-full-stack.ps1` (0.3.16 adopted our `Invoke-CurlJson` helpers, so it is a strict superset); `AIPC-DEPLOYMENT-HANDBOOK-ZH.md` (our copy was a stale 0.1.28 record). |
+  | Superseded, do NOT re-apply | the `openviking` `POSTGRES_PASSWORD` and `memory-prompts` mount (upstream deleted both; **they are ours and still required** — the merge keeps them); `deer-flow-run-recursion-cap.py`; the 28-file frontend overlay (upstream ships 42, ours is a subset). |
+
+  Two traps that cost real time and are easy to hit again:
+
+  1. **`AUTH_PASSWORD_USERS` moved to `env_file: .env.secrets` (`format: raw`).**
+     The live value in `.env` was `…:scrypt$$15$$…` — **5 doubled `$`** because
+     compose un-escapes `$$`→`$` inside `environment:`. A `raw` env_file does no
+     interpolation, so the value must be moved **unescaped** and the
+     `environment: AUTH_PASSWORD_USERS` line deleted (an `environment:` entry
+     WINS over `env_file`, which would silently re-introduce the truncation).
+     Prove it with the container's own validator:
+     `docker exec qm-pacgate-core node --input-type=module -e 'import {parsePasswordHash} from "/app/plugins/auth/src/password.ts"; …'`
+     → must print `ACCEPTED`.
+  2. **0.3.16 introduced an OpenViking schema migration.** `openviking 0.5.7`
+     reads `ov_accounts.frozen_files`; the image ships it as
+     `/opt/openviking-postgres/migrations/0002_account_frozen_files.sql`, and
+     `init.sql` is **byte-identical** between 0.3.9 and 0.3.16 so re-running
+     `init.sql` does not help. Without it openviking crash-loops with
+     `psycopg.errors.UndefinedColumn: column ov_accounts.frozen_files does not exist`
+     and the entrypoint only reports `asgi runtime failed`. Apply the migration,
+     then recreate. The error is masked by a logger filter in
+     `openviking_cli/utils/logger.py` that rewrites any `uvicorn.error` traceback
+     to `asgi runtime failed` — patch that filter out to see the real cause.
 
 ### 2. Pull the pinned images and recreate
 
@@ -330,6 +380,41 @@ docker compose -f compose.bundle.yaml up -d --force-recreate --no-deps `
 `up -d` alone is **not** enough for an env-only or mount-only change — Compose
 does not recreate on those. `--force-recreate --no-deps` is safe for bind-mounted
 state and named volumes, and avoids touching `pacgate-db`.
+
+> ⚠️ **`docker pull` stalls on this link; fetch blobs by range instead (measured
+> 2026-12-07).** The proxy is still dead, but clearing it is not sufficient: a
+> single HTTPS connection to ghcr.io **dies after roughly 2 MB** regardless of
+> blob size, so `docker pull` sits at 0 % for hours. Throughput scales with the
+> number of *concurrent range requests*, not with their size — measured on the
+> 0.3.16 set: 1 connection 24 KB/s, 8 × 4 MB ranges 186 KB/s, 32 ranges
+> 609 KB/s, 128 × 256 KB ranges **1.49 MB/s** (6.2 GB in 81 min). The working
+> tooling is committed and re-runnable:
+>
+> ```powershell
+> pwsh -File runtime/upgrade-0.3.16/fetch-chunked.ps1 -ChunkBytes 256KB -Concurrency 128
+> pwsh -File runtime/upgrade-0.3.16/build-archive.ps1    # docker-archive + docker load
+> ```
+>
+> `fetch-chunked.ps1` resolves the per-arch manifests, fetches every layer **and
+> config** blob as 256 KB ranges (one token per repo, handed to the parallel
+> workers via `env:` — `$using:` rejects an index expression), then verifies every
+> blob by sha256. `build-archive.ps1` re-lays them out as a docker-archive and
+> loads them.
+>
+> Two gotchas worth knowing: (a) an **OCI layout** makes `docker load` print
+> `Loaded image: …` and then load *nothing* on Docker 29.10.1/overlayfs — use the
+> docker-archive format; (b) `ConvertTo-Json` collapses a one-element array, and
+> `docker load` needs `manifest.json` to be a JSON **array**, so use
+> `ConvertTo-Json -InputObject @($body)`.
+>
+> Verify the load by **label**, not image id (Docker recomputes the id, so it
+> never equals the registry manifest digest):
+>
+> ```powershell
+> docker image inspect "ghcr.io/jzkk720/<img>:0.3.16" `
+>   --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+> # must be: 0.3.16 f9cd3e1e4273060abee72169f4f524b4afbdcb6b
+> ```
 
 ### 3. Push to the fork
 

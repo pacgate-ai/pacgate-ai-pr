@@ -364,6 +364,18 @@ services:
       # file is the one in this repo; parity is gated by
       # scripts/test-adapter-mount-parity.ps1.
       - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
+      # Extension package, on PYTHONPATH next to the adapters. Registered from
+      # the `plugins:` list in deer-flow-config.yaml; see
+      # deploy/client-bundle/extensions/pacgate_health/ for what it does (nothing
+      # but prove the extension platform loads and installs).
+      #
+      # A5 PARITY (fixed 2026-12-07): this mount existed in compose.prod.yaml but
+      # was MISSING here, so the bundle lane - the one this machine actually runs -
+      # had no pacgate_health module at all and `test-upstream-features.ps1`
+      # failed with `ModuleNotFoundError: No module named 'pacgate_health'`.
+      # Mounted rather than baked so the extension can be updated without an
+      # image rebuild, and read-only so the container cannot rewrite its own code.
+      - ./extensions/pacgate_health:/app/adapters/pacgate_health:ro
       # Persist deer-flow's own SQLite state (threads/runs/admin account) across
       # container recreation. Without this, every `docker compose up -d` resets
       # the deer-flow admin account and chat history (first-boot each time).

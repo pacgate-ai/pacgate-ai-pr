@@ -67,6 +67,19 @@ $ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 # pwsh OUTSIDE WindowsApps is trusted; anything else falls back - and the
 # fallback is verified-compatible, so a mis-detected PS7 costs nothing but the
 # shell it would have used.
+# Hoisted to the top of the file (2026-12-07): 0.3.16 calls this from
+# Confirm-ModelCapacityGate (invoked before this definition used to appear), so
+# the first -Update that reached the capacity gate hit
+#   "The term 'Invoke-WithNativeStderr' is not recognized"
+# PowerShell resolves functions at CALL time, not parse time, so a definition
+# placed after its caller is only safe when the caller also runs after it.
+function Invoke-WithNativeStderr {
+    param([Parameter(Mandatory = $true)][scriptblock]$Script)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $Script } finally { $ErrorActionPreference = $previous }
+}
+
 function Get-QmPowerShell {
     $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notlike '*\WindowsApps\*' } |
@@ -649,12 +662,6 @@ function Get-OllamaResidencyProfile {
 # WHAT THIS DOES NOT DO: it does not make a `2>&1 | Out-String` capture match
 #   PowerShell 7 - PS 5.1 still injects NativeCommandError decoration into that
 #   text. That is why the capture sites below use `2>$null`, never `2>&1`.
-function Invoke-WithNativeStderr {
-    param([Parameter(Mandatory = $true)][scriptblock]$Script)
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try { & $Script } finally { $ErrorActionPreference = $previous }
-}
 
 # Invoke an HTTP request and report its status code and body WITHOUT relying on
 # PowerShell 7-only parameters.
