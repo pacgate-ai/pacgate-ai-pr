@@ -66,6 +66,23 @@ function Invoke-MutationSuite {
 
     $pwshArgs = @('-NoProfile', '-File', $SuiteScript) + $SuiteArgs
 
+    # BASELINE EXIT CODE. Not every guarded "suite" is a pass/fail gate:
+    # audit-aipc-update-coverage.ps1 is a REPORT that exits 1 whenever any gap
+    # remains, which is its normal, correct output. Demanding exit 0 after restore
+    # therefore fails on a perfectly restored tree - measured 2026-12-07, when
+    # "restored files pass the full suite" went red with an empty [FAIL] list
+    # because the audit legitimately exited 1 on one open GAP.
+    #
+    # So capture the exit code ONCE, before any mutation, and require the restored
+    # run to match it. That is the real invariant: mutation must not change the
+    # verdict. A suite that is green before and green after passes; a report that
+    # exits 1 before and 1 after passes; a file corrupted by mutation would change
+    # the code (or the [FAIL] set) and still be caught.
+    $baselineOut = & pwsh @pwshArgs 2>&1 | Out-String
+    $baselineExit = $LASTEXITCODE
+    $baselineFails = @($baselineOut -split "`n" | Where-Object { $_ -match '\[FAIL\]' } |
+        ForEach-Object { $_.Trim() } | Sort-Object)
+
     # Snapshot every guarded file so restoration never depends on git state -
     # the harness must work on a dirty tree.
     $snapshots = @{}
@@ -215,13 +232,17 @@ function Invoke-MutationSuite {
         Write-Host 'Files restored.' -ForegroundColor DarkGray
     }
 
-    # Restored files must be green again, or the harness corrupted something.
-    # Exit code again - see the note above on why a text pattern does not work
-    # across suites.
+    # Restored files must be back to their PRE-MUTATION verdict, or the harness
+    # corrupted something. Compared against the baseline captured before any
+    # mutation, not against "exit 0" - see the note where $baselineExit is set.
     $out = & pwsh @pwshArgs 2>&1 | Out-String
     $suiteExit = $LASTEXITCODE
-    $leftOver = @($out -split "`n" | Where-Object { $_ -match '\[FAIL\]' } | ForEach-Object { $_.Trim() })
-    Check 'restored files pass the full suite' ($suiteExit -eq 0) "exit=$suiteExit; $(($leftOver -join ' | ').Trim())"
+    $leftOver = @($out -split "`n" | Where-Object { $_ -match '\[FAIL\]' } |
+        ForEach-Object { $_.Trim() } | Sort-Object)
+    $sameExit = ($suiteExit -eq $baselineExit)
+    $sameFails = (($leftOver -join "`n") -eq ($baselineFails -join "`n"))
+    Check 'restored files pass the full suite' ($sameExit -and $sameFails) `
+        "exit=$suiteExit (baseline $baselineExit); [FAIL] set changed: $(-not $sameFails); $(($leftOver -join ' | ').Trim())"
 
     # Write-Host, NOT Write-Output.
     #
