@@ -158,3 +158,12 @@ runtime/SECURITY-2026-11-08-redaction/pre-redaction-backup/
 # Re-created on every run, never needed in history.
 runtime/smoke-test/.token
 runtime/smoke-test/.matter
+
+# The v0.3.16 upgrade fetched 6.2 GB of GHCR blobs by hand (the Docker client's
+# own pull stalls on this link) and rebuilt them into loadable archives. That is
+# ~20 GB of derived, reproducible bytes - never commit it.
+runtime/upgrade-0.3.16/blobs/
+runtime/upgrade-0.3.16/chunks/
+runtime/upgrade-0.3.16/docker-archive/
+runtime/upgrade-0.3.16/oci/
+runtime/upgrade-0.3.16/*.tar
