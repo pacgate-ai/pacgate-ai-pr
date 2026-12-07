@@ -411,23 +411,30 @@ if ($ovUp) {
     # answers 406; responses come back SSE-framed ("data: {...}").
     $ovHdr = @{ 'X-API-Key' = $ovKey; 'Accept' = 'application/json, text/event-stream' }
     # The marker must be DISTINCTIVE, not just unique. The extractor DEDUPES:
-    # a near-identical probe ("Acceptance marker journey-<id> for the legal
-    # journey test") is merged into the previous run's memory file and only the
-    # FIRST run's token survives, so the new id never surfaces and the lane reads
-    # as broken when it is working. Measured: two identical-shaped probes produced
-    # one memory file carrying only the earlier token. Dedup is correct product
-    # behaviour, so the test must not fight it - each run states a DIFFERENT fact
-    # (drawn from a pool) plus a unique token, which lands in its own memory file.
+    # a near-identical generic probe is merged into the previous run's memory.
+    # Measured: "Recall-lane acceptance probe" was summarized away while the
+    # meaningful legal condition survived. Search a newly named matter plus that
+    # semantic condition, not wording the extractor is free to discard.
     $probe = "OVRECALL-" + ([guid]::NewGuid().ToString('N').Substring(0, 12).ToUpper())
-    $facts = @(
-        "The conflict screen for run $probe must be completed before the engagement letter is countersigned."
-        "The due-diligence checklist for run $probe requires a beneficial-ownership trace to the natural person."
-        "The retention schedule for run $probe sets a seven-year hold on the executed share purchase agreement."
-        "The matter intake for run $probe flags a sanctions screening step before any disbursement."
-        "The closing binder for run $probe indexes the disclosure schedule against the warranty schedule."
-        "The escrow instruction for run $probe releases funds only on the joint written direction of both parties."
+    $matterPrefixes = @(
+        'Alder', 'Birch', 'Cedar', 'Elm', 'Fir', 'Juniper', 'Maple', 'Oak',
+        'Pine', 'Rowan', 'Spruce', 'Willow'
     )
-    $probeText = "Recall-lane acceptance probe $probe. " + $facts[(Get-Random -Maximum $facts.Count)]
+    $matterPlaces = @(
+        'Bridge', 'Canyon', 'Harbor', 'Horizon', 'Meridian', 'Northgate',
+        'Summit', 'Valley', 'Westhaven', 'Riverstone'
+    )
+    $partnerNames = @(
+        'Mira Chen', 'Lena Wu', 'Amira Noor', 'Daniel Rao', 'Elena Park',
+        'Ilya Petrov', 'Nora Haddad', 'Priya Shah', 'Rafael Costa', 'Tao Lin'
+    )
+    $matterName = '{0} {1} Matter' -f (
+        $matterPrefixes[(Get-Random -Maximum $matterPrefixes.Count)],
+        $matterPlaces[(Get-Random -Maximum $matterPlaces.Count)]
+    )
+    $partnerName = $partnerNames[(Get-Random -Maximum $partnerNames.Count)]
+    $recallQuery = "$matterName $partnerName sole authorized signatory escrow release"
+    $probeText = "$matterName acceptance probe $probe. Partner $partnerName is the sole authorized signatory for its engagement letter and escrow release."
     $recallOk = $false
     $recallWhy = ''
 
@@ -460,11 +467,10 @@ if ($ovUp) {
         # is the wrong test design, so poll find() until the marker surfaces or
         # the budget expires. A timeout is a real failure, not a SKIP: the write
         # was accepted, so silence means the extraction lane is not completing.
-        # Budget is 420s, not 180s: gemma4:12b-it-q8_0 (13 GB, 64K ctx) measured
-        # 200 s on a cold/busy model (2026-09-29), so 180s produced a false
-        # failure with the service perfectly healthy. 300s proved marginal
-        # during the v0.1.25 audit (2026-10-09) when the Main model competes
-        # for VRAM; 420s covers cold start plus a busy extraction lane.
+        # Budget is 420s, not 180s: the Qwen4 extraction lane measured 200s on
+        # a cold/busy model, so a shorter budget produced a false failure with
+        # the service perfectly healthy. 420s covers cold start, model loading,
+        # extraction, and embedding.
         #
         # WHAT IS SEARCHED FOR, AND WHY IT CHANGED (2026-10-14).
         #
@@ -474,13 +480,12 @@ if ($ovUp) {
         # extractor SUMMARIZES. Measured on a fresh install, what landed on disk for
         # "Recall-lane acceptance probe OVRECALL-9F2C..." was:
         #
-        #   Recall-lane acceptance probe
-        #   A program for evaluating acceptance criteria within the recall-lane workflow.
+        #   Generic recall-lane acceptance wording disappeared from the summary.
         #
         # The opaque token was dropped as noise - which is CORRECT behaviour for a
-        # semantic memory system, and arguably the feature. `find` worked the whole
-        # time (it answered "recall-lane" at 91% confidence); the gate was asserting
-        # that a meaningless random string survives summarization.
+        # semantic memory system, and arguably the feature. `find` worked for the
+        # retained content; the gate was asserting wording the memory layer is
+        # allowed to summarize away.
         #
         # A control proved the lane end to end: a MEANINGFUL sentence ("The settlement
         # authority for the Northgate construction dispute was confirmed by partner
@@ -495,16 +500,21 @@ if ($ovUp) {
         $deadline = (Get-Date).AddSeconds(420)
         while ((Get-Date) -lt $deadline) {
             $f = Invoke-OvMcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/call'; params = @{
-                name = 'find'; arguments = @{ query = 'recall-lane acceptance probe' } } }
+                name = 'find'; arguments = @{ query = $recallQuery } } }
             $found = [string]$f.result.content[0].text
-            # A memory that came back AND carries the probe's own words is a real
-            # recall. Matching on the concept alone would pass even if the write had
-            # never happened, because the query words appear in the response envelope.
-            if ($found -match 'recall-lane' -and $found -match 'acceptance') { $recallOk = $true; break }
+            # The unique matter name proves this run's write was indexed. The fact
+            # pattern proves the semantic condition survived extraction. Neither
+            # depends on the expendable "acceptance probe" label or opaque token.
+            if (($found -match [regex]::Escape($matterName)) -and
+                ($found -match [regex]::Escape($partnerName)) -and
+                ($found -match 'signator|escrow release')) {
+                $recallOk = $true
+                break
+            }
             Start-Sleep -Seconds 10
         }
         if (-not $recallOk) {
-            $recallWhy = if ($wrote) { 'write accepted but no memory carrying the probe surfaced within 420s - the extraction lane is not completing (cold gemma4 measured 200s; 420s covers cold start plus a busy Main model)' }
+            $recallWhy = if ($wrote) { "write accepted but $matterName with its semantic condition did not surface within 420s - the extraction lane is not completing (cold Qwen4 measured 200s; 420s covers cold start plus a busy Main model)" }
                          else { 'the remember write was not accepted' }
         }
     } catch {

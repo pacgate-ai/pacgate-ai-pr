@@ -288,3 +288,9 @@ deploy/client-bundle/compose.local-dev-override.yaml
 deploy/client-bundle/deer-flow-config.local.yaml
 deploy/client-bundle/compose.local-model-override.yaml
 deploy/client-bundle/compose.local-api-override.yaml
+deploy/client-bundle/deer-flow-config.aipc-32g.yaml
+
+# Repomix packed output (may contain sensitive paths/contents; never commit)
+repomix-output*
+repomix-output*.xml
+repomix-output*.md
