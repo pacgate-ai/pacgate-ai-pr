@@ -65,10 +65,19 @@ services:
     # Password-account hashes are supplied here, NOT in .env: a scrypt hash contains
     # `$` separators, and compose interpolates `$15`/`$8`/`$salt` in an `environment:`
     # value, silently truncating the hash so qm rejects it with the misleading
-    # "not produced by the password helper". env_file passes bytes through unexpanded.
+    # "not produced by the password helper". env_file alone is NOT enough either -
+    # see `format: raw` below.
     env_file:
       - path: .env.secrets
         required: false
+        # `format: raw` is MANDATORY, not tidiness. Compose v2.24+ interpolates
+        # `$` inside env_file values by default, and a scrypt hash is full of
+        # them: `scrypt$15$8$1$<salt>$<digest>` lost `$pe5uPILGVtG_Nr` on
+        # 2026-12-02 and core refused to boot with "the hash for
+        # admin@pacgate-law.com was not produced by the password helper".
+        # The comment above used to claim env_file passes bytes through
+        # unexpanded; that was true of older Compose and is not true of v5.8.1.
+        format: raw
     depends_on:
       - pg
     # ISOLATION, AND WHY THIS SYSCTL IS MANDATORY.
