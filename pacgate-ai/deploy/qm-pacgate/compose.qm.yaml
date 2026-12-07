@@ -111,11 +111,13 @@ services:
       AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
       AUTH_SIGNING_JWK: ${AUTH_SIGNING_JWK}
       AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS}
-      # Optional password accounts (<email>:<scrypt-hash>). 0.1.18 disables sign-in EMAIL
-      # by default, and the portal form then says "Email delivery isn't configured" - so
-      # without this, staff cannot sign in at all except via an operator-run
-      # `qm admin-login`. Generate entries with new-password-user.ps1, which uses qm's own
-      # hash helper (a hand-rolled scrypt digest is rejected).
+      # AUTH_PASSWORD_USERS IS NOT SET HERE. It lives in `.env.secrets` above,
+      # which compose loads with `format: raw`. An `environment:` entry would
+      # WIN over `env_file` and re-introduce compose interpolation, truncating
+      # the scrypt hash at its `$` separators - the exact failure the raw
+      # env_file exists to prevent ("the hash for <email> was not produced by
+      # the password helper"). Generate entries with new-password-user.ps1,
+      # which uses qm's own hash helper.
       # Sign-in email is disabled by default; this key is still REQUIRED by config
       # validation even so. AUTH_BRAND_NAME keeps the branded sign-in page.
       AUTH_EMAIL_TRANSPORT: smtp
@@ -207,7 +209,7 @@ services:
       # sandbox fail 403 while the same call from deer-flow (which sends
       # OPENVIKING_SERVICE_KEY) succeeded - one lane working masked the other.
       FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY: ${OPENVIKING_SERVICE_KEY}
-      FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_API_KEY}
+      FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_SERVICE_KEY}
       FLY_RESIDENT_ENV_OPENVIKING_ACCOUNT: ${OPENVIKING_ACCOUNT}
       FLY_RESIDENT_ENV_OPENVIKING_USER: ${OPENVIKING_USER}
       FLY_RESIDENT_ENV_FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY}
@@ -286,7 +288,22 @@ services:
     restart: unless-stopped
 
   pg:
-    image: pgvector/pgvector:0.8.1-pg16
+    # Pinned by DIGEST to the pgvector/pgvector:pg16 image already on this AIPC.
+#
+# v0.3.9 pins the floating tag `0.8.1-pg16`, which cannot be pulled here:
+# docker.io is unreachable from this box (AGENTS.md, "VPN required for GitHub +
+# Docker"), so `docker compose up` fails at image resolution and the whole qm
+# stack never starts. Measured 2026-12-03.
+#
+# The substitution is safe because qm does not use pgvector at all - grepping
+# 0.1.20's source for CREATE EXTENSION / vector( returns nothing. It is a plain
+# PostgreSQL 16 server that happens to ship the extension. The local image is
+# PostgreSQL 16.16, the same major/minor as the pinned one, and its pgvector is
+# 0.8.7 (newer, not older).
+#
+# Re-pin to the upstream tag once docker.io is reachable, or when a release
+# actually starts depending on the extension.
+    image: pgvector/pgvector@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     container_name: qm-pacgate-pg
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}

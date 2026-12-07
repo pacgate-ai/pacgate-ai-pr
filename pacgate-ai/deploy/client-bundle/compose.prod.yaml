@@ -735,6 +735,13 @@ services:
     # a cold extractor, which is why the extraction budget must cover minutes).
     # Configured via ov.conf.template -> OPENVIKING_CONF_CONTENT -> this service.
       - ./openviking:/app/.openviking
+      # Pacgate 2026-12-03: the memory-extraction prompt fork. Declared on
+      # deer-flow but NOT on openviking, so the extractor ran with its built-in
+      # prompts and every extraction died with
+      # "memory operations parse failed; retrying error_code=parse_error" - the
+      # model was asked for a schema it had never been shown. A5 asserts this
+      # mount exists in BOTH compose files.
+      - ./memory-prompts:/app/prompts/memory:ro
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
       # The Postgres account store (server.account_store in ov.conf) reads this

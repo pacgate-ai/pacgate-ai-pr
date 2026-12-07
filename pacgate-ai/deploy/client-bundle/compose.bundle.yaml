@@ -576,8 +576,24 @@ services:
     # a cold extractor, which is why the extraction budget must cover minutes).
     # Configured via ov.conf.template -> OPENVIKING_CONF_CONTENT -> this service.
       - ./openviking:/app/.openviking
+      # Pacgate 2026-12-03: the memory-extraction prompt fork. This mount was
+      # declared on deer-flow but NOT on openviking, so the extractor ran with its
+      # built-in prompts and every extraction died with
+      # "memory operations parse failed; retrying error_code=parse_error" - the
+      # model was asked for a schema it had never been shown. The loader reads
+      # all four templates from prompts_dir, so this is a directory mount.
+      - ./memory-prompts:/app/prompts/memory:ro
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
+      # Pacgate 2026-12-03: ov.conf carries "${POSTGRES_PASSWORD}" in
+      # server.account_store.params, and the server expands it with
+      # os.path.expandvars at read time. Without this line the placeholder
+      # expands to EMPTY, the account store cannot authenticate, and the
+      # lifespan startup dies with
+      #   psycopg.OperationalError: password authentication failed for user "pacgate"
+      # which the entrypoint reports only as "asgi runtime failed" - the
+      # container then crash-loops and /health never answers.
+      POSTGRES_PASSWORD: ${PACGATE_DB_PASSWORD}
     restart: unless-stopped
 
   nginx:
