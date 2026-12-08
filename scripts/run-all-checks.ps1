@@ -1367,16 +1367,27 @@ Write-Host '=== Live-stack gates (exit 2 = CANNOT CHECK, not a failure) ===' -Fo
 # hidden by retagging the local build onto the release tag (which would make
 # test-release-provenance bless an artifact it had not seen).
 #
-# The declaration is passed here only when the file actually exists, so a
-# machine without a local override runs the gate in its strict default. The gate
-# still fails an image that matches neither the pin nor the declaration, and
-# still fails a declaration that names a different service - both asserted
+# The declaration is passed here only when the override is ACTUALLY IN USE, not
+# merely present on disk. A file left behind after a rollback would otherwise
+# silently weaken this gate on every future run: the gate would accept a locally
+# built image as "declared" while the stack is meant to be on published pins.
+# The marker is the file's own STATUS line, so retiring an override is a one-line
+# edit and cannot be forgotten in a separate place.
+#
+# The gate still fails an image that matches neither the pin nor the declaration,
+# and still fails a declaration that names a different service - both asserted
 # synthetically inside the gate itself.
 $gateArgs = @{}
 $localApiOverride = 'deploy/client-bundle/compose.local-api-override.yaml'
 if (Test-Path $localApiOverride) {
-    $gateArgs['scripts/test-stack-version-coherence.ps1'] = @('-DeclaredOverride', $localApiOverride)
-    Write-Host ("  note: {0} exists, so the coherence gate runs with -DeclaredOverride" -f $localApiOverride) -ForegroundColor DarkGray
+    $ovText = Get-Content $localApiOverride -Raw -Encoding UTF8
+    if ($ovText -match 'STATUS[^\r\n]*NOT IN USE') {
+        Write-Host ("  note: {0} exists but is marked NOT IN USE, so the coherence gate runs STRICT" -f $localApiOverride) -ForegroundColor DarkGray
+    }
+    else {
+        $gateArgs['scripts/test-stack-version-coherence.ps1'] = @('-DeclaredOverride', $localApiOverride)
+        Write-Host ("  note: {0} is IN USE, so the coherence gate runs with -DeclaredOverride" -f $localApiOverride) -ForegroundColor Yellow
+    }
 }
 
 foreach ($s in $liveStackGates) {
