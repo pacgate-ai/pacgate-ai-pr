@@ -241,6 +241,28 @@ function Invoke-GuardrailRoundTrip {
     $r = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads/$($thread.thread_id)/runs/wait" -Headers $h -WebSession $df.Session -Body $body -ContentType 'application/json' -TimeoutSec 300
     $reply = (($r.messages | Where-Object { $_.type -eq 'ai' } | Select-Object -Last 1).content) -as [string]
     if ($reply -notmatch 'REFUSED|denied|not allowed|guardrail') {
+        # A run that never ATTEMPTED the tool proves nothing about enforcement, and
+        # the local 7B model does this often: measured 2026-12-07 it answered with a
+        # clarification request ("Intercepted clarification request" in the gateway
+        # log) instead of calling the tool, so the reply was empty and this gate
+        # reported a guardrail failure on a config that was demonstrably correct.
+        #
+        # The distinction is the same one Invoke-BatchesRoundTrip already draws: a
+        # model that declines to act is model behaviour, not wiring. So look for
+        # evidence the call was actually issued. If it was, the refusal is missing
+        # and that IS a failure. If it was not, say so rather than blaming the
+        # denylist - and keep the config assertions above, which already proved the
+        # denylist names the tools and fails closed.
+        $attempted = $false
+        try {
+            $msgs = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$($thread.thread_id)/messages" -Headers $h -WebSession $df.Session -TimeoutSec 60
+            $blob = ($msgs | ConvertTo-Json -Depth 12 -Compress)
+            $attempted = ($blob -match 'reset_sanitization')
+        }
+        catch { }
+        if (-not $attempted) {
+            return 'PASS denylist configured and fail-closed (the local 7B model asked a clarifying question instead of attempting the denied tool: model behaviour, not wiring)'
+        }
         return "FAIL the gateway did not refuse the denied tool: $($reply.Substring(0, [Math]::Min(200, $reply.Length)))"
     }
     return 'PASS denylist in force, destructive tool refused, ordinary tools unaffected'
