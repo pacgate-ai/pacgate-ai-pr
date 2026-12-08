@@ -122,6 +122,40 @@ powershell -ExecutionPolicy Bypass -NoProfile -File .\runtime\capture-runtime.ps
 `openviking` are already digest-pinned — follow that pattern. See
 `runtime/RUNTIME-INVENTORY.md` for the full list.
 
+### ⚠️ `docker image prune` breaks the qm sandbox lane — the image is not a container
+
+**Measured 2026-12-08.** A `docker image prune` removed
+`ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.16` and the qm sandbox lane went
+silently dead. Nothing in `docker ps` changes, because **sandbox workers are
+ephemeral containers created per turn by core** — they are not members of the
+compose stack and there is no long-running container to notice.
+
+The failure is loud only if you drive a turn. `local-sandbox.ts:127` runs
+`docker image inspect -f {{.Id}} <LOCAL_SANDBOX_IMAGE>` before every spawn and
+throws `local sandbox image … not found` when it is absent. So the check is:
+
+```powershell
+# the EXACT precondition the spawn path uses, run inside core
+docker exec qm-pacgate-core sh -c 'docker image inspect -f "{{.Id}}" ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.16'
+# exit 0 + an image id = the lane can spawn. Non-zero = it cannot.
+```
+
+**Recovery without the network.** The 18 layer blobs (1.12 GB) are already in
+`runtime/upgrade-0.3.16/blobs/` from the release fetch, so the image can be
+rebuilt offline — `docker pull` failed here with a TLS handshake timeout:
+
+```powershell
+pwsh -File runtime/upgrade-0.3.16/build-archive.ps1 -Repo qm-pacgate-sandbox-local
+docker image inspect ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.16 `
+  --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
+# must print 0.3.16
+```
+
+**Do not prune images on this box without checking this one first.** The other
+seven release images are safe to prune — they back running containers, so
+`docker image prune` (which only removes *dangling* images) leaves them alone.
+The sandbox image has no container, so it is dangling by definition.
+
 ### ⚠️ Named-volume / project-name hazard (already triggered on this machine)
 
 Docker Compose prefixes named volumes with the **Compose project name**. If that
@@ -366,6 +400,44 @@ git rev-parse "${newRoot}:pacgate-ai"   # must equal: git rev-parse "v0.2.3^{tre
      `PACGATE_MODEL_MAIN` in its failure detail for exactly this reason.
      `inkling-2-small:cloud` remains the correct *fallback* in
      `pacgate-core/src/lib.rs` and both compose files — do not "fix" those.
+
+- **v0.3.17 — ANALYSED, DELIBERATELY DEFERRED (2026-12-08).** We stay pinned to
+  **v0.3.16** for now. The analysis is done and preserved so the adoption is a
+  mechanical repeat, not a re-investigation.
+
+  **v0.3.16 is NOT `upstream/main`.** `v0.3.17^{commit}` == `upstream/main`
+  (`f565e9e`), tagged 2026-12-07 09:30 — i.e. it was already released when the
+  0.3.16 sync began. **Always resolve `upstream/main` before choosing a tag:**
+  `git ls-remote upstream refs/heads/main`, then compare to the newest tag.
+  Adopting a tag without that check silently lands you one release behind.
+
+  **Why deferred:** v0.3.17's only functional change is `install.ps1` step 7h
+  (qm live provider reconciliation), and **this box is not affected by the bug it
+  fixes** — `base_model_configs`, `custom_model_providers` and `model_registry`
+  are all **empty**, and `config.ts:610` seeds `modelId` from `PI_MODEL` as a
+  *default*, so with no persisted row the env value applies. There is no
+  correctness gain to buy, and the release is not yet fully settled upstream.
+
+  **What the adoption costs when we do it** (all measured, all preserved):
+
+  | Item | Value |
+  |---|---|
+  | Files changed | 22 — **0 added, 0 deleted** (1054 files in both trees) |
+  | Our deltas touched | **4 of 15** |
+  | `compose.bundle.yaml` / `compose.prod.yaml` | image tags only |
+  | `compose.qm.yaml` | `LOCAL_SANDBOX_IMAGE` tag only |
+  | `install.ps1` | one **pure addition** (step 7h); `git merge-file --diff3` was clean, **0 conflicts** |
+  | New layers vs 0.3.16 | **41 of 95** (4.12 GB) — every repo rebuilt |
+  | Layers reusable from the 0.3.16 fetch | **54** (1.99 GB) |
+
+  **v0.3.17 does NOT fix our `install.ps1` hoist.** It still defines
+  `Invoke-WithNativeStderr` at L652 and first uses it at L347. The hoist stays.
+
+  **Tooling is committed and re-runnable** in `runtime/upgrade-0.3.17/`:
+  `resolve-manifests.ps1` (records every layer+config digest with its owning
+  repo), `fetch-whole.ps1`, `fetch-chunked.ps1`, plus the resolved manifests and
+  `local-only-manifest.txt`. The 2.11 GB of fetched blobs were deleted; re-run
+  the fetcher. The full adoption is preserved on branch `wip/v0.3.17-adoption`.
 
 ### 2. Pull the pinned images and recreate
 
