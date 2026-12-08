@@ -48,12 +48,19 @@ $g   = ConvertFrom-CodePoints @(0x6388,0x6743)                             # 授
 $l1  = ConvertFrom-CodePoints @(0x6CD5,0x5F8B,0x6570,0x636E,0x5E93)        # 法律数据库
 $l2  = ConvertFrom-CodePoints @(0x5883,0x5916,0x6CD5,0x5F8B,0x6570,0x636E,0x5E93,0x548C,0x7F51,0x7AD9) # 境外法律数据库和网站
 $b1  = ConvertFrom-CodePoints @(0x767E,0x5BB8,0x41,0x49)                   # 百宸AI (prefix)
+# The EXACT filename, not the 4-char prefix. Measured 2026-12-07: the prefix
+# matched two tracked files that are BLANK TEMPLATES - every credential column
+# reads "□ 待填写" - so the check reported TRACKED=True for a file that is not
+# tracked at all and sent the operator hunting a leak that does not exist. A
+# credential check that cries wolf is worse than none: the next real hit gets
+# dismissed. 百宸AI系统资源接入清单V2.docx
+$b2  = ConvertFrom-CodePoints @(0x767E,0x5BB8,0x41,0x49,0x7CFB,0x7EDF,0x8D44,0x6E90,0x63A5,0x5165,0x6E05,0x5355,0x56,0x32) + '.docx'
 
 $probes = @(
     @{ Label = 'OPERATOR.md (handbook creds)';        Needle = 'pacgate-ai-remote-handbook/OPERATOR.md' },
     @{ Label = 'legal-DB passwords .md';              Needle = "MCP$g/$l1" + 'MCP.md' },
     @{ Label = 'overseas legal-DB .md';               Needle = "MCP$g/$l2.md" },
-    @{ Label = 'resource inventory .docx';            Needle = "$b1" }
+    @{ Label = 'resource inventory .docx';            Needle = "$b2" }
 )
 
 foreach ($p in $probes) {
@@ -64,10 +71,17 @@ foreach ($p in $probes) {
 
 $lines.Add('')
 $lines.Add('--- controls (prove the byte matcher works) ---')
-foreach ($ctrl in @(@{L='OPERATOR.md positive control'; N='OPERATOR.md'}, @{L='bogus negative control'; N='zzz-not-real-9911-xyz.md'})) {
-    $hb = Find-Bytes -hay $raw -needle ([System.Text.Encoding]::UTF8.GetBytes($ctrl.N))
-    $lines.Add(('{0,-38} hits={1}' -f $ctrl.L, $hb.Count))
-}
+# A control that can never fire proves nothing. The original positive control was
+# 'OPERATOR.md', which is NOT tracked - so it reported hits=0 and the "controls"
+# section silently asserted nothing. Use a path that IS tracked, and assert it.
+$ctrlPos = 'pacgate-ai/Cargo.toml'
+$ctrlNeg = 'zzz-not-real-9911-xyz.md'
+$hp = Find-Bytes -hay $raw -needle ([System.Text.Encoding]::UTF8.GetBytes($ctrlPos))
+$hn = Find-Bytes -hay $raw -needle ([System.Text.Encoding]::UTF8.GetBytes($ctrlNeg))
+$lines.Add(('{0,-38} hits={1}  (MUST be > 0)' -f "positive control: $ctrlPos", $hp.Count))
+$lines.Add(('{0,-38} hits={1}  (MUST be 0)' -f "negative control: $ctrlNeg", $hn.Count))
+if ($hp.Count -eq 0) { $lines.Add('CONTROL FAILED: the matcher cannot find a tracked path - every TRACKED=False above is meaningless.') }
+if ($hn.Count -ne 0) { $lines.Add('CONTROL FAILED: the matcher matched a path that does not exist.') }
 
 [System.IO.File]::WriteAllText($out, ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
