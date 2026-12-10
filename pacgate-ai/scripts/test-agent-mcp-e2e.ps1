@@ -38,7 +38,13 @@ param(
     [string]$NginxUrl    = 'http://localhost:8089',
     [string]$Email       = 'admin@pacgate-law.com',
     [string]$Password    = '',
-    [int]$TimeoutSec     = 300,
+    # Pacgate 2026-12-10: 300 -> 900. The shipped default is qwen4:35b-a3b, which
+    # prefills at ~100 tok/s; a ~23k-token agent prompt needs ~230s before the
+    # first token, and a larger one exceeded 300s. The gate then reported
+    # "the run failed with HTTP no-response after ~300s", which reads like the
+    # KeyError-class defect it is meant to catch but was only a timeout.
+    # 900s matches DEERFLOW_STREAM_IDLE_TIMEOUT_S in both compose files.
+    [int]$TimeoutSec     = 900,
     [string]$ServerFile  = 'deploy/pacgate-mcp/server.py'
 )
 

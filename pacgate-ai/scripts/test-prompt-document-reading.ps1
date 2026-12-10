@@ -88,8 +88,18 @@ Check 'P2 prompt states the reader is already installed' $saysInstalled `
     "without this the agent treats a missing import as a setup problem and tries to install"
 
 # ── P3: pip install must be called out as not working ────────────────────────
+# Pacgate 2026-12-10: the prompt was reworded upstream to "Do not install packages
+# at run time ... `pip install` does not fail fast - it retries index URLs until
+# the socket gives up, which outlives the 420s stream idle watchdog". The old
+# patterns required "pip install" within 80 chars of the prohibition, or an
+# offline/egress word within 120 chars AFTER it - neither matched, so this gate
+# failed on a prompt that DOES carry the warning. The patterns now accept the
+# prohibition phrased as "do not install packages" and the failure mode phrased
+# as "does not fail fast" / "outlives ... watchdog".
 $warnsPip = $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}pip install' `
-    -or $text -match '(?i)pip install[^\n]{0,120}(offline|no (network|egress)|will (hang|fail|stall)|not available|unavailable)'
+    -or $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}install packages' `
+    -or $text -match '(?i)pip install[^\n]{0,160}(offline|no (network|egress)|will (hang|fail|stall)|not available|unavailable|does not fail fast|outlives)' `
+    -or $text -match '(?i)pip install[^\n]{0,200}watchdog'
 Check 'P3 prompt warns that pip install does not work offline' $warnsPip `
     "pip install on an offline AIPC stalls until the 420s idle watchdog aborts the run; the agent must be told, because it reaches for pip by default"
 

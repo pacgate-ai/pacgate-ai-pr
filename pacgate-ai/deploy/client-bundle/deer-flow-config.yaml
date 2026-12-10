@@ -14,10 +14,13 @@
 # egress as a side effect of prompt size, upload, or not touching the picker.
 # `scripts/test-chat-no-auto-egress.ps1` enforces that distinction.
 #
-# Default (first) model = nemotron-3.5-bolt:e4b-q8_0 (schema-valid structured/tool
-# calls, benchmarked end-to-end). ornith-1.5:9b was removed from the picker on
-# 2026-12-03; no local fallback is listed after it - the cloud entries are reachable
-# only by explicit selection.
+# Default (first) model = qwen4:35b-a3b (LOCAL master, 1M context). Pacgate
+# 2026-12-10: promoted from the Aipc32-only block by operator decision - the
+# context and retention outweigh the ~4x speed cost, and the cloud entries stay
+# one pick away for speed/thinking. nemotron-3.5-bolt:e4b-q8_0 remains the
+# fast local alternative and the utility-lane model. ornith-1.5:9b was removed
+# from the picker on 2026-12-03; no local fallback is listed after it - the cloud
+# entries are reachable only by explicit selection.
 #
 # IMPORTANT: the deep-research "Generate follow-up questions" step uses structured
 # output (json_schema -> Ollama grammar). Some local models (e.g. ornith-1.5:9b)
@@ -48,6 +51,42 @@
 # it. 4096 was tested first but is too tight for heavy research runs (thinking +
 # long answers share one budget). Do NOT raise back to 16384.
 models:
+  # ── LOCAL DEFAULT: qwen4 master ────────────────────────────────────────
+  # Pacgate 2026-12-10: ACTIVATED as models[0] on this machine, by operator
+  # decision. The 1M context and the retention it buys are worth more here than
+  # raw speed, and cloud entries remain one pick away for speed/thinking.
+  #
+  # MEASURED on this box (RX 7600 XT 16 GB + 31 GB RAM), not assumed:
+  #   ollama ps -> 27 GB resident, 52%/48% CPU/GPU, ctx 65536
+  #   eval rate -> 24.28 tok/s at 676 tokens (warm); 18.27 tok/s cold
+  #   nemotron-3.5-bolt:e4b-q8_0 for comparison -> 99.60 tok/s, 1.7 GB, 100% GPU
+  # So this is ~4x slower than the 7.5B it replaces. That is the accepted trade.
+  #
+  # The 36 GB figure is the ON-DISK weight set, not residency: 27 GB is what
+  # Ollama actually allocates. 17-21 of 42 layers overflow to CPU, which is the
+  # mixed-residency path working as designed, not a misconfiguration.
+  #
+  # CAPACITY GATE: test-aipc-capacity-fit.ps1 returns FITS_WITH_OFFLOAD for this
+  # entry (36 GB <= 16 GB VRAM + (31 GB RAM - 8 GB reserve) = 39 GB). That verdict
+  # is only granted with -AllowMixedResidency, which install.ps1 passes for the
+  # Aipc32 profile and NOT for Compact. See the note at Confirm-ModelCapacityGate.
+  - name: qwen4-35b-a3b-local
+    display_name: Qwen4 35B-A3B (Local master)
+    description: LOCAL default. 27 GB resident (36 GB on disk), mixed RAM/dGPU. 1M context, vision + tools + thinking. ~24 tok/s here.
+    use: langchain_openai:ChatOpenAI
+    model: qwen4:35b-a3b
+    api_key: ollama
+    base_url: http://host.docker.internal:11434/v1
+    max_tokens: 8192
+    temperature: 0.1
+    top_p: 0.9
+    stream_chunk_timeout: 600
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_disabled:
+      reasoning_effort: none
+
   # Pacgate 2026-10-19: WITHDRAWN from the shipped picker - 25.0 GB against a
   # 16 GB AIPC card. On the dev box (96 GiB) it is excellent; on a client AIPC it
   # cannot fit, so Ollama spills to CPU and the run presents as a hang with no
@@ -115,7 +154,7 @@ models:
   # reasoning chars, 300/300 tokens. With it: 43 chars, 11 tokens, finish=stop.
   - name: nemotron-bolt-7b-local
     display_name: Nemotron 3.5 Bolt 7.5B (Local)
-    description: LOCAL default. 9.8 GB, fits a 16 GB AIPC card. 3x faster than the 12B it replaces.
+    description: Fast local alternative. 9.8 GB, fits a 16 GB AIPC card, ~100 tok/s. Also the utility-lane model (memory/title/summarization).
     use: langchain_openai:ChatOpenAI
     model: nemotron-3.5-bolt:e4b-q8_0
     api_key: ollama
@@ -249,28 +288,6 @@ models:
   #   base_url: http://host.docker.internal:11434/v1
   #   max_tokens: 8192
   #   temperature: 0.1
-
-  # ── AIPC 32/16 PROFILE: qwen4 master ───────────────────────────────────
-  # Inactive in the compact tracked config. render-model-profile.ps1 activates
-  # this block for the explicit Aipc32 installer profile. The 36 GB weight set
-  # cannot be 100% resident on the 16 GB RX 7600 XT; that profile therefore
-  # requires and verifies mixed VRAM/system-RAM residency.
-  # - name: qwen4-35b-a3b-local
-  #   display_name: Qwen4 35B-A3B (Local master)
-  #   description: AIPC 32/16 local master. 36 GB, vision + tools + thinking + 1M context; mixed RAM/dGPU residency.
-  #   use: langchain_openai:ChatOpenAI
-  #   model: qwen4:35b-a3b
-  #   api_key: ollama
-  #   base_url: http://host.docker.internal:11434/v1
-  #   max_tokens: 8192
-  #   temperature: 0.1
-  #   top_p: 0.9
-  #   stream_chunk_timeout: 600
-  #   supports_thinking: true
-  #   supports_vision: true
-  #   supports_reasoning_effort: true
-  #   when_thinking_disabled:
-  #     reasoning_effort: none
 
   # ── AIPC 32/16 PROFILE: inkling mini sub ────────────────────────────────
   # Inactive in the compact tracked config. The renderer activates this block as
@@ -463,8 +480,14 @@ model_routing:
   # when the conversation is genuinely large, and it stays on the same resident
   # model rather than swapping in a bigger one. deer-flow's schema keeps the key
   # name `cloud_model`; read it as "the escalation target".
-  local_model: nemotron-bolt-7b-local
-  cloud_model: nemotron-bolt-7b-local
+  # Pacgate 2026-12-10: both lanes follow the new local master. Escalation used
+  # to swap to a bigger model; with qwen4 as models[0] there is nothing bigger to
+  # swap to locally, so escalation stays on the same resident model and
+  # `message_token_threshold` does the real work. Keeping these on nemotron would
+  # have made every automatic lane load a SECOND model alongside qwen4 - two
+  # resident models on a 16 GB card, which is the stall this block exists to avoid.
+  local_model: qwen4-35b-a3b-local
+  cloud_model: qwen4-35b-a3b-local
   message_token_threshold: 40000
   # Pacgate 2026-10-17: DEAD SIGNAL, left at the schema default on purpose.
   # Measured live on 0.1.31: the bound surface is 44 tools (7 sandbox + 2
@@ -513,7 +536,14 @@ memory:
     prompts_dir: /app/prompts/memory
     model:
       provider: openai
-      model: nemotron-3.5-bolt:e4b-q8_0
+      # Pacgate 2026-12-10: follow models[0]. This lane runs OUTSIDE the run
+      # scheduler's slot (max_concurrent_runs_per_user: 1), so it can fire while a
+      # chat run is mid-prefill. Pointing it at a DIFFERENT tag made Ollama evict
+      # qwen4 to load the 7.5B, and the chat run then stalled with no astream
+      # output until the idle watchdog killed it - measured live on run 248b4bd7.
+      # Same tag as models[0] means one resident model, which is the rule the
+      # title lane below already states.
+      model: qwen4:35b-a3b
       api_key: ollama
       base_url: http://host.docker.internal:11434/v1
       temperature: 0.1
@@ -572,8 +602,13 @@ skill_evolution:
 # DEERFLOW_TITLE_INVOKE_TIMEOUT_S=8 in compose, so it needs no 30B model.
 # nemotron-bolt-7b-local shares its Ollama tag with the memory pin above, so title and
 # memory work converge on ONE resident model instead of adding a third.
+#
+# Pacgate 2026-12-10: both now point at qwen4:35b-a3b, the same tag as models[0].
+# The rule above is the reason: a utility lane on a DIFFERENT tag evicts the chat
+# model mid-run, and the chat run then produces no astream output until the idle
+# watchdog kills it (measured live on run 248b4bd7). One tag = one resident model.
 title:
-  model_name: nemotron-bolt-7b-local
+  model_name: qwen4-35b-a3b-local
 
 # Pacgate 2026-10-09: ENABLE conversation summarization. Root cause this
 # fixes: summarization was UNCONFIGURED (null -> disabled by default), so
@@ -625,7 +660,11 @@ summarization:
   # the memory pin, so chat, title, memory and summarization now all converge on ONE resident
   # model. The 8192 cap is kept (not the 2048 memory cap) because summary length
   # is less predictable than a short fact block.
-  model_name: nemotron-bolt-7b-local
+  #
+  # Pacgate 2026-12-10: repointed to qwen4-35b-a3b-local, the same tag as models[0].
+  # Summarization fires mid-run on long threads, so a different tag here evicts the
+  # chat model exactly when the thread is largest - the worst possible moment.
+  model_name: qwen4-35b-a3b-local
   # Pacgate 2026-10-23: trigger 12000 -> 36000. This is the fix for the
   # "42 steps and no report" hang. The old 12000 was BELOW the unremovable
   # per-call floor, which turned this lane into a treadmill.

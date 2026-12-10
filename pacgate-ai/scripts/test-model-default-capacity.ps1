@@ -253,11 +253,17 @@ try {
     }
     Copy-Item 'deploy/client-bundle/openviking/ov.conf.template' `
         (Join-Path $bundleRoot 'openviking/ov.conf.template') -Force
+    # Pacgate 2026-12-10: the shipped compact config now carries a mixed-residency
+    # default (qwen4:35b-a3b, 36 GB on disk / 27 GB resident), so the gate is run
+    # the way install.ps1 now runs it for Compact - with host RAM and
+    # -AllowMixedResidency. The assertion is therefore "models[0] is parsed and is
+    # NOT over cap", accepting either verdict; it still fails on OVER_CAP and on
+    # "no active models[0] parsed", which are the two defects it exists to catch.
     $bundleCapacity = & $PowerShellLauncher -NoProfile -File `
         (Join-Path $bundleScripts 'test-aipc-capacity-fit.ps1') `
-        -VramGB 16 -Strict -Report 2>&1 | Out-String
+        -VramGB 16 -SystemRamGB 32 -AllowMixedResidency -Strict -Report 2>&1 | Out-String
     Check 'packaged capacity gate parses models[0] from extracted bundle layout' `
-        ($bundleCapacity -match 'models\[0\].*FITS_VRAM' -and
+        ($bundleCapacity -match 'models\[0\].*FITS_(VRAM|WITH_OFFLOAD)' -and
          $bundleCapacity -notmatch 'no active models\[0\] parsed')
     Check 'packaged capacity gate reads compose/prepull/OpenViking from bundle root' `
         ($bundleCapacity -notmatch 'not found - cannot check B3' -and

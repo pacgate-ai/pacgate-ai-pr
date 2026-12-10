@@ -374,6 +374,28 @@ function Confirm-ModelCapacityGate {
             '-AllowMixedResidency'
         )
     }
+    else {
+        # Pacgate 2026-12-10: the COMPACT profile can also ship a mixed-residency
+        # default. qwen4:35b-a3b is 36 GB on disk and 27 GB resident, so it is
+        # OVER_CAP against a bare 16 GB dGPU budget but FITS_WITH_OFFLOAD once
+        # host RAM is counted. Without this, promoting qwen4 to models[0] in the
+        # tracked compact config made the NEXT -Update throw
+        #   "the shipped default model cannot load on this host"
+        # on the very machine that runs it - a gate that blocks its own default.
+        #
+        # This does NOT weaken the stop: the budget is still VRAM + (RAM - 8 GB
+        # reserve), so a model that genuinely cannot fit still reports OVER_CAP
+        # and still throws. It only stops judging a mixed-residency model against
+        # VRAM alone. When RAM cannot be read the budget stays VRAM-only, which is
+        # the stricter of the two.
+        $systemRam = Get-TotalPhysicalMemoryGiB
+        if ($systemRam -gt 0) {
+            $gateArgs += @(
+                '-SystemRamGB', ([int][math]::Floor($systemRam)),
+                '-AllowMixedResidency'
+            )
+        }
+    }
 
     $out = (Invoke-WithNativeStderr {
         & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate @gateArgs 2>$null

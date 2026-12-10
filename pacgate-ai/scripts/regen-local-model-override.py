@@ -224,12 +224,19 @@ def promote_entry(lines: list[str], name: str) -> list[str]:
     lines = lines[: models_idx + 1] + entry + lines[models_idx + 1 :]
 
     # Converge every auxiliary lane onto the promoted entry, including the
-    # `cloud_model: nemotron-bolt-7b-local` pin - the tracked config uses that name as
-    # its "heavy lift" alias, and the promoted entry serves that role here.
+    # `cloud_model` pin - the tracked config uses that name as its "heavy lift"
+    # alias, and the promoted entry serves that role here.
+    #
+    # Pacgate 2026-12-10: the tracked config's lane pins moved to
+    # `qwen4-35b-a3b-local` when qwen4 became models[0]. The generator is
+    # deliberately strict (it refuses to guess), so the expected names are
+    # updated here rather than loosened - a silent 0-hit pass would leave the
+    # e4b resident alongside the promoted model, which is the two-resident-models
+    # stall this whole block exists to prevent.
     pins = [
-        ("model_name", "nemotron-bolt-7b-local", 2),
-        ("local_model", "nemotron-bolt-7b-local", 1),
-        ("cloud_model", "nemotron-bolt-7b-local", 1),
+        ("model_name", "qwen4-35b-a3b-local", 2),
+        ("local_model", "qwen4-35b-a3b-local", 1),
+        ("cloud_model", "qwen4-35b-a3b-local", 1),
     ]
     for key, old, expected in pins:
         pattern = re.compile(rf"^(\s+){key}: {re.escape(old)}$")
@@ -379,9 +386,9 @@ def main() -> int:
             )
 
     retarget(r"^(\s{6})model: nemotron-3\.5-bolt:e4b-q8_0$", r"\1model: " + MEM74, 1)
-    retarget(r"^(\s+)model_name: nemotron-bolt-7b-local$", r"\1model_name: " + BOLT74, 2)
-    retarget(r"^(\s+)local_model: nemotron-bolt-7b-local$", r"\1local_model: " + BOLT74, 1)
-    retarget(r"^(\s+)cloud_model: nemotron-bolt-7b-local$", r"\1cloud_model: " + BOLT74, 1)
+    retarget(r"^(\s+)model_name: qwen4-35b-a3b-local$", r"\1model_name: " + BOLT74, 2)
+    retarget(r"^(\s+)local_model: qwen4-35b-a3b-local$", r"\1local_model: " + BOLT74, 1)
+    retarget(r"^(\s+)cloud_model: qwen4-35b-a3b-local$", r"\1cloud_model: " + BOLT74, 1)
 
     _require_valid_yaml(BANNER + "\n".join(lines), DST.name)
     DST.write_text(BANNER + "\n".join(lines), encoding="utf-8")

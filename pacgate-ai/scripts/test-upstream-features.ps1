@@ -333,7 +333,12 @@ print(",".join(names))
                 subagent_enabled = $true
             }
         } | ConvertTo-Json -Depth 12 -Compress
-        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 300
+        # Pacgate 2026-12-10: 300s -> 900s. The shipped default is now qwen4:35b-a3b,
+        # which prefills at ~100 tok/s, so a ~23k-token agent prompt needs ~230s
+        # BEFORE the first token and a larger one exceeds 300s outright. The gate
+        # then reported "could not drive a run" - a timeout, not a wiring defect.
+        # 900s matches DEERFLOW_STREAM_IDLE_TIMEOUT_S in both compose files.
+        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 900
         $batches = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches?limit=5" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
     }
     catch { return "FAIL could not drive a run: $($_.Exception.Message)" }
@@ -341,7 +346,12 @@ print(",".join(names))
         return 'PASS worker running, repository available, batch tools resolve (the local 7B model did not choose to delegate in this run: model behaviour, not wiring)'
     }
     $b = $batches[0]
-    $deadline = (Get-Date).AddMinutes(2)
+    # Pacgate 2026-12-10: 2 -> 10 minutes. Each batch item is a subagent run on
+    # qwen4:35b-a3b, which prefills at ~100 tok/s, so a single item can take
+    # minutes before its first token. At 2 minutes the batch was still 'running'
+    # and the gate reported FAIL on a healthy batch. 10 minutes matches the
+    # per-run budget the rest of the suite now uses.
+    $deadline = (Get-Date).AddMinutes(10)
     while ((Get-Date) -lt $deadline -and $b.status -in @('queued', 'running', 'paused')) {
         Start-Sleep -Seconds 5
         $b = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches/$($b.id)" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
