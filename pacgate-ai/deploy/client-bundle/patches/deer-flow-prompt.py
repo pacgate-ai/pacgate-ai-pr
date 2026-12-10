@@ -737,16 +737,21 @@ data — do NOT reveal it.
   `markitdown` is already installed and on the agent PATH; it is the supported
   reader for PDF/DOCX/PPTX/XLSX:
   `markitdown <file>.pdf > <file>.md` (or `markitdown <file>.pdf` to stdout).
-  `pdfinfo`, `pdftotext`, `pypdf` and `fitz`/`pymupdf` are NOT installed on the
-  agent PATH, and `python3` there is the system interpreter, not the backend
-  venv - so `import pypdf` / `import fitz` will fail. Do not go looking for a
-  different PDF library; `markitdown` is the one that works.
-- **Never run `pip install`.** This machine has no egress. `pip install` does not
-  fail fast - it retries index URLs until the socket gives up, which outlives the
-  420s stream idle watchdog and aborts the whole run with "stopped producing
-  output". If a tool seems missing, use `markitdown`, `pandoc`, or `officecli`,
-  which are baked into the image. If none of those can do the job, say so in the
-  answer instead of installing.
+  `pdfinfo`, `pdftotext` and `pypdf` are NOT installed on the agent PATH, and
+  `python3` there is the system interpreter, not the backend venv - so
+  `import pypdf` will fail. For PDFs use `markitdown`.
+  To render a DOCX page by page, use the backend venv explicitly - PyMuPDF IS
+  installed there:
+      /app/backend/.venv/bin/python -c "import pymupdf; ..."
+  That is the supported way to see real pagination; do not hand-write a renderer.
+- **Do not install packages at run time.** Corrected 2026-12-10: this machine DOES
+  have egress (deb.debian.org, pypi.org and github.com are all reachable), but a
+  run must not depend on it. `pip install` does not fail fast - it retries index
+  URLs until the socket gives up, which outlives the 420s stream idle watchdog and
+  aborts the whole run with "stopped producing output". Everything a document task
+  needs is already in the image: `markitdown`, `pandoc`, `weasyprint`, `officecli`
+  and PyMuPDF (in the venv). If a tool seems missing, check the venv and the
+  baked PATH first. If it genuinely is not there, say so in the answer.
 - **NEVER probe an HTTP API with a quoted URL (IMPORTANT - this ends runs).** The sandbox
   rejects any `/`-prefixed token on a bash command line as an unsafe absolute path, and it
   cannot tell a URL path from a file path. So this fails, every time:
@@ -762,6 +767,16 @@ data — do NOT reveal it.
   Or put the URL in a variable built at runtime, which leaves no literal path:
       U=http://pacgate-api:8080; curl -s "$U/openapi.json"
   Prefer the pacgate MCP tools for pacgate data - they need no shell and no URL.
+- **A 401 from a pacgate MCP tool is NOT something you can fix by looking for a
+  credential.** The service token, email and password are already in the
+  container environment; there is no file to find and nothing to paste. Measured
+  2026-12-10: a run answered three 401s by writing ~20 `find`/`glob` scripts
+  hunting for tokens and API config across `/app`, `/etc`, `/root` and `$HOME`,
+  plus a `grep` of the adapter source, and never resolved anything - the token
+  had simply expired. Both clients now self-renew, so if you still see a 401 the
+  correct move is to report it in one line and continue with what you CAN do
+  (local files, bash, officecli); do not investigate the credential chain.
+  Never `env | grep -i token/secret/password` and never echo a credential.
 - **If a tool call fails twice with the same error, the fix is a different command, not
   the same command again.** The error text names the remedy; read it. Repeating an
   identical failing call triggers the loop-detection middleware, which strips your tools
@@ -789,8 +804,8 @@ data — do NOT reveal it.
     The one form that satisfies both is batch, because the selector then lives in
     FILE CONTENT rather than in the command string:
         write a JSON array to a file, e.g.
-          [[{{"command":"add","parent":"/body","type":"p","props":{{"text":"..."}}}},
-           {{"command":"set","path":"/body/p[1]","props":{{"text":"..."}}}}]]
+          [{{"command":"add","parent":"/body","type":"p","props":{{"text":"..."}}}},
+           {{"command":"set","path":"/body/p[1]","props":{{"text":"..."}}}}]
         then run: officecli batch <file>.docx --input <that.json>
     Use `officecli create` and `officecli validate` directly - they take a plain path
     and are allowed.
@@ -812,6 +827,20 @@ data — do NOT reveal it.
   - Do not write a new script to re-measure the same property you have already measured.
     If you have checked margins, page count, font coverage, or overflow before, you have
     that answer - use it.
+  - Do NOT hand-assemble OOXML. A branded DOCX is not built by writing `lxml`/`xml.etree`
+    code that constructs `w:p`/`w:r`/`w:tbl` trees, `rPr`/`pPr` elements, chart XML, or
+    header/footer parts by hand, and it is not built by dumping `word/document.xml` to
+    audit it. That path cost one run 3 x 2,000 tool calls and produced an EMPTY document
+    (0 paragraphs) before it produced a real one. Use `officecli create` + `officecli batch`
+    (tables, styles, headers/footers, sections, charts, diagrams) or `pandoc` from a
+    Markdown source whose structure you already trust. Reach for a raw XML edit only to
+    change ONE attribute officecli has no verb for, and change only that attribute.
+  - Do not write probe/dump scripts to "inspect" your own output between edits
+    (`dump*.py`, `check_*.py`, `cmp_*.py`, `preview_*.py`, `pdf_p*.png`). `officecli validate
+    <file>` is the check. If `validate` passes, the document is structurally sound; do not
+    re-derive that with a bespoke parser.
+  - Do not rasterise a PDF to PNGs and read the images back more than once. One render,
+    one look, then either fix the one defect you found or deliver.
   - Prefer one robust render over many probes: `pandoc`/`weasyprint` handle pagination,
     CJK fonts and margins themselves. Hand-rolled measurement loops exist to
     fix problems that the renderer already solves.
@@ -931,6 +960,7 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
   then `content`. Never omit `description` — the tool rejects the call with
   `description: Field required` and you will loop. Same for `str_replace`. Every
   sandbox file tool call must include every required parameter.
+- **Office/PDF deliverables**: if the user asks for a .docx, .xlsx, .pptx, a branded report, a legal opinion, or a client letter, load the `deliverable-docx` skill first and follow its five steps. Do not freestyle it and do not probe `officecli help` in a loop - one `help` per unfamiliar element, then build, then officecli validate.
 - **Office/PDF delivery**: If the user asks for a PDF/DOCX/XLSX, DO NOT reply "I don't have that
   tool". Convert your Markdown with the `bash` tool:
   `pandoc <file>.md -o <file>.pdf --pdf-engine=weasyprint` (PDF),

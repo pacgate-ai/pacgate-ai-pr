@@ -50,6 +50,37 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Run a native command that may write to stderr WITHOUT the Windows built-in
+# PowerShell 5.1 turning that stderr into a terminating error.
+#
+# THE DEFECT THIS EXISTS FOR (measured on this box, not theorised):
+#   This script sets $ErrorActionPreference = "Stop" (above). On PowerShell 5.1,
+#   ANY native command that writes to stderr becomes a TERMINATING error when a
+#   redirection is attached - `2>&1`, `2>$null` and `*>` are ALL affected.
+#   `docker compose up -d` writes its progress ("Volume ... Creating",
+#   "Container ... Running") to stderr on EVERY run, so the installer died at
+#   the compose-up step with a NativeCommandError and never reached the tenant
+#   or admin bootstrap. PowerShell 7 does not do this, which is why a dev box
+#   running pwsh never saw it and a client AIPC running the built-in shell did.
+#
+#   try/catch does NOT help: the error is caught, but the remainder of the try
+#   block is skipped and any assignment in flight is silently lost. Verified.
+#
+# WHAT THIS DOES: lowers the preference to "Continue" for the duration of the
+#   scriptblock so stderr is non-terminating, then restores it. $LASTEXITCODE is
+#   preserved across the boundary, so the explicit exit-code checks that follow
+#   still work. A `2>$null` capture is byte-identical to PowerShell 7's.
+#
+# WHAT THIS DOES NOT DO: it does not make a `2>&1 | Out-String` capture match
+#   PowerShell 7 - PS 5.1 still injects NativeCommandError decoration into that
+#   text. That is why the capture sites below use `2>$null`, never `2>&1`.
+function Invoke-WithNativeStderr {
+    param([Parameter(Mandatory = $true)][scriptblock]$Script)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $Script } finally { $ErrorActionPreference = $previous }
+}
 $DataDir = ".\data"
 $ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 
@@ -67,19 +98,6 @@ $ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 # pwsh OUTSIDE WindowsApps is trusted; anything else falls back - and the
 # fallback is verified-compatible, so a mis-detected PS7 costs nothing but the
 # shell it would have used.
-# Hoisted to the top of the file (2026-12-07): 0.3.16 calls this from
-# Confirm-ModelCapacityGate (invoked before this definition used to appear), so
-# the first -Update that reached the capacity gate hit
-#   "The term 'Invoke-WithNativeStderr' is not recognized"
-# PowerShell resolves functions at CALL time, not parse time, so a definition
-# placed after its caller is only safe when the caller also runs after it.
-function Invoke-WithNativeStderr {
-    param([Parameter(Mandatory = $true)][scriptblock]$Script)
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try { & $Script } finally { $ErrorActionPreference = $previous }
-}
-
 function Get-QmPowerShell {
     $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notlike '*\WindowsApps\*' } |
@@ -638,30 +656,6 @@ function Get-OllamaResidencyProfile {
     }
 }
 
-# Run a native command that may write to stderr WITHOUT the Windows built-in
-# PowerShell 5.1 turning that stderr into a terminating error.
-#
-# THE DEFECT THIS EXISTS FOR (measured on this box, not theorised):
-#   This script sets $ErrorActionPreference = "Stop" (above). On PowerShell 5.1,
-#   ANY native command that writes to stderr becomes a TERMINATING error when a
-#   redirection is attached - `2>&1`, `2>$null` and `*>` are ALL affected.
-#   `docker compose up -d` writes its progress ("Volume ... Creating",
-#   "Container ... Running") to stderr on EVERY run, so the installer died at
-#   the compose-up step with a NativeCommandError and never reached the tenant
-#   or admin bootstrap. PowerShell 7 does not do this, which is why a dev box
-#   running pwsh never saw it and a client AIPC running the built-in shell did.
-#
-#   try/catch does NOT help: the error is caught, but the remainder of the try
-#   block is skipped and any assignment in flight is silently lost. Verified.
-#
-# WHAT THIS DOES: lowers the preference to "Continue" for the duration of the
-#   scriptblock so stderr is non-terminating, then restores it. $LASTEXITCODE is
-#   preserved across the boundary, so the explicit exit-code checks that follow
-#   still work. A `2>$null` capture is byte-identical to PowerShell 7's.
-#
-# WHAT THIS DOES NOT DO: it does not make a `2>&1 | Out-String` capture match
-#   PowerShell 7 - PS 5.1 still injects NativeCommandError decoration into that
-#   text. That is why the capture sites below use `2>$null`, never `2>&1`.
 
 # Invoke an HTTP request and report its status code and body WITHOUT relying on
 # PowerShell 7-only parameters.
@@ -2774,7 +2768,6 @@ function Invoke-Bootstrap {
         Write-Host "         Verify manually: SELECT email, role, system_role FROM users;" -ForegroundColor Yellow
     }
 
-
     # (4) ENSURE THE ADMIN HOLDS THE TENANT ROLE THAT GATES APPROVE/RESTORE.
     #
     # `system_role` and `role` are DIFFERENT columns and gate DIFFERENT things.
@@ -3727,6 +3720,49 @@ if (-not $Update) {
     }
 }
 
+# 7h. Reconcile qm's live model registry.
+#
+# The tracked qm.config.jsonc describes the desired role split, but qm persists the
+# custom provider and org base model in Postgres. Re-staging files at step 7f or
+# changing PI_MODEL in .env does not migrate that runtime state, so a legacy AIPC
+# can keep MiniMax as its sole effective picker choice after every -Update even
+# though the tracked defaults now name Inkling as the master and register all
+# three cloud models. The same mismatch also affects a first install if setup-qm
+# starts core without performing this live reconciliation.
+#
+# This is idempotent and does not restart qm. The registration script only updates
+# the live custom-provider record and org base-model pointer after authenticating
+# through qm's admin API.
+$qmProviderRuntime = Join-Path $PSScriptRoot 'qm-pacgate'
+$qmProviderScript = Join-Path $qmProviderRuntime 'register-ollama-provider.ps1'
+$qmCoreRunning = @(Invoke-WithNativeStderr {
+    docker ps --filter 'name=^qm-pacgate-core$' --format '{{.Names}}' 2>$null
+}) -contains 'qm-pacgate-core'
+
+if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
+    Write-Host "`nReconciling qm's live Ollama model provider..." -ForegroundColor Cyan
+    & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $qmProviderScript `
+        -Model 'inkling-2-small:cloud'
+    $qmProviderExit = $LASTEXITCODE
+    if ($qmProviderExit -eq 0) {
+        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all three cloud models' -ForegroundColor Green
+    }
+    elseif ($qmProviderExit -eq 2) {
+        Write-Host '[WARN] qm provider reconciliation could not be checked; live picker state may still be stale.' -ForegroundColor Yellow
+        Write-Host "       Run: .\qm-pacgate\register-ollama-provider.ps1 -Model 'inkling-2-small:cloud'" -ForegroundColor Yellow
+    }
+    else {
+        throw "qm Ollama provider reconciliation failed with exit $qmProviderExit."
+    }
+}
+elseif (-not $qmCoreRunning) {
+    Write-Host '[WARN] qm core is not running; skipped live Ollama provider reconciliation.' -ForegroundColor Yellow
+    Write-Host "       After qm starts, run: .\qm-pacgate\register-ollama-provider.ps1 -Model 'inkling-2-small:cloud'" -ForegroundColor Yellow
+}
+else {
+    Write-Host '[WARN] qm provider script is missing; live picker state was not reconciled.' -ForegroundColor Yellow
+}
+
 # 8. Wait for health
 Write-Host "`nWaiting for services to start..." -ForegroundColor Cyan
 Start-Sleep -Seconds 10
@@ -3822,3 +3858,4 @@ Write-Host "Manage:" -ForegroundColor Cyan
 Write-Host "  docker compose -f compose.prod.yaml logs -f    (view logs)" -ForegroundColor Gray
 Write-Host "  docker compose -f compose.prod.yaml down       (stop)" -ForegroundColor Gray
 Write-Host "  .\install.ps1 -Update                            (update to new version)" -ForegroundColor Gray
+
