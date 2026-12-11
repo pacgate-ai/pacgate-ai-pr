@@ -232,6 +232,51 @@ services:
       #   then re-apply the "Pacgate: forward the deployment's sandbox credentials" block.
       # audit-qm-bootstrap.ps1 §3c fails if this mount or that block goes missing.
       - ./patch/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro
+      # Pacgate 2026-12-11: the sign-in form could not be submitted from a browser.
+      #
+      # The auth broker serves its pages with `referrer-policy: no-referrer` (and a
+      # matching <meta>). Chrome responds to a form POST from such a page by sending
+      # `Origin: null` and NO `Sec-Fetch-Site` header. The portal's broker proxy
+      # (plugins/portal/src/index.ts:867) requires `sameOriginRequest`, which accepts
+      # only a matching Origin, or Origin:null WITH Sec-Fetch-Site: same-origin. With
+      # neither, every password sign-in returned 403 "cross-origin request refused".
+      #
+      # Measured 2026-12-11 in a real Chrome against the live stack:
+      #   page served with no-referrer  -> POST /idp/authorize sent origin:null, no
+      #                                    Sec-Fetch-Site -> 403
+      #   same page with same-origin    -> POST sent origin:http://pacgate-ai02:8182
+      #                                    -> 302 to /auth/callback
+      #   curl with Origin matching     -> 302
+      #   curl with Origin:null         -> 403
+      #   curl with Origin:null + Sec-Fetch-Site: same-origin -> 302
+      #
+      # `same-origin` keeps the security intent (no referrer leaves the origin) while
+      # letting the browser send a real Origin, which is what the guard needs. The
+      # header and the <meta> must agree: the meta alone is not enough because the
+      # response header wins, and the header alone is not enough for older engines.
+      #
+      # Regenerate on a qm pin move:
+      #   docker cp <new-core>:/app/plugins/auth/src/pages.ts  deploy/qm-pacgate/patch/auth-pages.ts
+      #   docker cp <new-core>:/app/plugins/auth/src/server.ts deploy/qm-pacgate/patch/auth-server.ts
+      #   then re-apply the no-referrer -> same-origin change in both.
+      - ./patch/auth-pages.ts:/app/plugins/auth/src/pages.ts:ro
+      - ./patch/auth-server.ts:/app/plugins/auth/src/server.ts:ro
+      # Pacgate 2026-12-11: the web UI rendered a blank page on a plain-http origin.
+      #
+      # The UI calls crypto.randomUUID() at MODULE INIT (core-bridge), and that
+      # function exists only in a SECURE CONTEXT. Measured 2026-12-11 in Chrome against
+      # http://pacgate-ai02:8182: isSecureContext false, crypto.randomUUID undefined,
+      # and the page threw before React mounted:
+      #   TypeError: crypto.randomUUID is not a function
+      #     at /assets/core-bridge-*.js
+      # The same page on http://localhost IS a secure context and works, which is why
+      # this only bites a LAN hostname - and why it looked like a broken sign-in.
+      #
+      # The shim is a same-origin asset loaded before the app bundle, so it satisfies
+      # `script-src 'self'` without loosening the CSP. dist-web is read-only in the
+      # image, so the file is bind-mounted in; shell.ts is patched to inject the tag.
+      - ./patch/crypto-randomuuid-polyfill.js:/app/plugins/web-ui/dist-web/assets/crypto-randomuuid-polyfill.js:ro
+      - ./patch/web-shell.ts:/app/src/web/shell.ts:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - qm-pacgate-coredata:/data
     ports:
