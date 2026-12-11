@@ -113,3 +113,67 @@ both ways: no floor -> INFO + exit 0; forced floor_present=true -> FAIL + exit 1
   fetched), cross-stack-credentials, qm-currentness (qm not staged at
   deploy/client-bundle/qm-pacgate).
 - Animations and AG-UI are genuinely unexercised, not "passing".
+
+---
+
+## CORRECTION (2026-12-11 22:00) — the audit compared against the tag, not the branch
+
+The audit above reported three defects as "open" that upstream had **already
+fixed**. The mistake was resolving `v0.3.21` and stopping there.
+
+`v0.3.21` is `061d6c20`. `upstream/main` had already moved to `68b4bc38` with
+three commits past the tag:
+
+| Commit | What it fixes |
+|---|---|
+| `416a91ce` | recursion_limit counts GRAPH SUPER-STEPS (~16/turn), so 1000 was ~63 agent turns; lead agent had no token_budget at all; a finished deliverable was thrown away when the run died |
+| `a81b0eba` | the delivery backstop's first version was backwards - it dropped `report.pdf` (the real 561 KB deliverable) and shipped `docx_proof.html` |
+| `68b4bc38` | asserts the RENDERED AIPC profile carries the budget, not just the tracked files |
+
+**Rule for next time:** resolve `upstream/main` before choosing a tag.
+`git ls-remote upstream refs/heads/main`, then compare to the newest tag. A tag
+is a point in time; the branch is where the fixes land.
+
+### What was actually wrong on this box
+
+| Item | State before | State now |
+|---|---|---|
+| `recursion_limit` | 1000 / ceiling 2000 | **2000 / 3000** |
+| top-level `token_budget` | **absent** (lead agent uncapped) | **enabled, 2M** |
+| delivery backstop | **absent** from worker.py | present, wired into the recursion path |
+| `PACGATE_MODEL_MAIN` | `inkling-2-small:cloud` | **`deepseek-v4.1-flash:cloud`** |
+
+The model drift is the one that mattered most in practice: `inkling-2-small:cloud`
+emits the `generate_docx` tool call as **prose** on 4 of 10 runs, which is exactly
+the "8 passed, 2 failed" signature. AGENTS.md had recorded this on 2026-12-07;
+the live `.env` had drifted anyway. After restoring `deepseek-v4.1-flash:cloud`,
+the gate passed **8/8 consecutive runs with 0 failures**.
+
+### officecli 1.0.164 — the user's premise was correct
+
+`officecli diagram` at 1.0.164 is genuinely broken (floating `wp:anchor` +
+`wrapNone`, every figure at the same `posOffset 493902`, 0 `word/media`, 0
+`a:blip`). Upstream's fix is **not** a binary upgrade - it is the skill
+prescribing inline `picture` PNGs instead, which is what `ef7807cd` / `1189700d`
+did and what this adoption now carries.
+
+Proven end to end on this box:
+
+```
+officecli query t.docx picture --compact   -> total: 1 of 2 elements
+officecli query t.docx section --compact   -> total: 1 of 2 elements
+OOXML: wp:inline=1  wp:anchor=0  wrapNone=0  a:blip=1
+PDF:   pages=1  images=1
+       image bbox y 140.1 -> 267.6
+       text before ends 140.6, text after starts 269.3   (no overlap)
+```
+
+### Suite after the adoption
+
+`107 registered / 102 passed / 5 skipped / 0 failed`, exit 0.
+The count moved 106 -> 107 because `test-delivery-backstop.ps1` was added -
+upstream shipped the `.py` test but never registered it, so nothing in the suite
+would have caught the backstop rule inverting.
+
+Log: `runtime/upgrade-0.3.21/run-all-checks-5.log`.
+Commit: `6a5d7b0e`.
