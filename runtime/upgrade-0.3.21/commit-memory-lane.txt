@@ -1,0 +1,65 @@
+fix(models): move the memory lane off qwen4, and stop three gates reporting stale premises
+
+MEASURED on this box (RX 7600 XT 16 GB + 31 GB RAM), not assumed.
+
+1. The memory lane must not run on models[0] when models[0] is a 27 GB MoE.
+
+   Commit 968e4057 re-homed memory extraction onto qwen4:35b-a3b to keep one
+   resident model. That reasoning holds only when models[0] is small. With qwen4
+   it starves chat, because the two lanes share ONE set of weights
+   (OLLAMA_NUM_PARALLEL=2 gives two slots on the same model, not two models).
+
+   Measured over 26 memory updates: avg 592 s, max 1587 s, 21 of 26 over 400 s.
+   The cost is the prefill, not the generation - the update prompt carries
+   ~20,900 tokens (input_tokens 22574 in the extraction metrics) and qwen4
+   prefills at ~60 tok/s because 17-21 of its 42 layers overflow to CPU.
+
+   Worse, qwen4 loses the prompt cache on roughly every other round:
+     "forcing full prompt re-processing due to lack of cache data
+      (likely due to SWA or hybrid/recurrent memory)"
+   103 such events in the log. A cached round takes 11-15 s; a cache-miss round
+   pays the full 348 s. Measured live 2026-12-11 17:19: the memory lane sat at
+   60 tok/s prefill while the concurrent chat run generated at 0.53 t/s.
+
+   Back on nemotron-3.5-bolt:e4b-q8_0 (1.7 GB, 100% GPU), which is what the
+   0.2.37 config used before 2026-12-10 re-homed it:
+     same 23,391-token prompt -> 16.76 s (1396 tok/s), zero new cache misses
+     a real memory update -> 101 s, vs 592 s average on qwen4 (5.9x)
+   The trade is one cold reload of qwen4 afterwards, bounded by
+   DEERFLOW_STREAM_IDLE_TIMEOUT_S=900.
+
+   Verified: test-agent-mcp-e2e 9/9 (was 5 passed, 1 failed - E2 timed out at
+   900 s with no output), test-document-generation-e2e 19/19.
+
+2. test-model-picker-e2e: TimeoutSec 420 -> 900.
+
+   Measured inside run-all-checks: the run took 434 s and the client aborted 14 s
+   before it succeeded, so the gate reported "HTTP 200 but no assistant message"
+   for a run that had completed. In isolation the same run takes 186 s. 900
+   matches the other live gates.
+
+3. test-document-generation-e2e: retry a 5xx instead of throwing to the catch.
+
+   The retry loop only covered "the model did not invoke the tool", so a 500
+   bypassed it entirely. Measured: the gate failed with "POST .../execute returns
+   a result" while passing 19/19 standalone and 5/5 in a -FailureRateRuns soak;
+   the API log showed the step starting and then, 11.4 s later, a 500 with no
+   error body. A real regression fails every attempt, so retrying cannot mask it
+   - verified by pointing the gate at a nonexistent workflow: it retried 3 times
+   and still failed.
+
+4. audit-recursion-regressions: detect the floor instead of assuming it.
+
+   v0.3.16 deleted deer-flow-run-recursion-cap.py and DEERFLOW_MIN_RECURSION_LIMIT;
+   upstream's _clamp_recursion_limit() is min(value, max_limit) - it caps downward
+   only and never raises a caller's budget. So "a kill at a client-supplied
+   budget" is now the documented behaviour, and this audit was reporting a
+   REGRESSION for a mechanism that is deliberately gone (1 such run, the
+   2026-11-07 one, still inside the window).
+
+   The gate now probes the running stack for a floor and only treats a
+   caller-supplied kill as a regression when one exists. Verified both ways: with
+   no floor it reports INFO and exits 0; forcing floor_present=true makes it
+   report FAIL and exit 1, so it still catches a real regression.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
