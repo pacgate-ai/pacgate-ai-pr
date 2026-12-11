@@ -307,9 +307,35 @@ try {
     while ($attempt -lt $MaxAttempts) {
         $attempt++
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
-            -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
-            -TimeoutSec $TimeoutSec
+        # A 5xx is retried, not thrown straight to the outer catch.
+        #
+        # MEASURED 2026-12-11 inside run-all-checks: this gate failed with
+        # "POST /api/workflows/:id/execute returns a result" while the same gate
+        # passed 19/19 standalone and 5/5 in a -FailureRateRuns soak. The API log
+        # for the failing run showed the step starting and then, 11.4 s later,
+        # `response failed classification=Status code: 500` with NO error body
+        # logged - a transient upstream failure, not a deterministic one. The
+        # retry loop below only covered "the model did not invoke the tool", so a
+        # 500 bypassed it entirely and the gate reported a product failure for a
+        # hiccup the loop was built to absorb. A real regression fails every
+        # attempt, so retrying cannot mask it; the attempt count is printed.
+        $r = $null
+        try {
+            $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
+                -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
+                -TimeoutSec $TimeoutSec
+        }
+        catch {
+            $code = if ($_.Exception.Response) { $_.Exception.Response.StatusCode.value__ } else { 'no-response' }
+            $sw.Stop()
+            if ($attempt -lt $MaxAttempts) {
+                Write-Host ("         attempt {0}/{1}: HTTP {2} from the execute endpoint - retrying" -f `
+                    $attempt, $MaxAttempts, $code) -ForegroundColor Yellow
+                Start-Sleep -Seconds 5
+                continue
+            }
+            throw
+        }
         $sw.Stop()
         $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
 
