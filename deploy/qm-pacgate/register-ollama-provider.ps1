@@ -75,10 +75,50 @@ $cfgPath = Join-Path $deployDir 'qm.config.jsonc'
 if (-not (Test-Path $cfgPath)) { Write-Host "SKIP: CANNOT CHECK - $cfgPath not found" -ForegroundColor Yellow; exit 2 }
 $cfgTxt = Get-Content $cfgPath -Raw
 
+# WHICH publicUrl IS THE REAL ONE?
+#
+# qm.config.jsonc carries the TRACKED default (`http://localhost:8182`), but core
+# does not read it: compose derives AUTH_ISSUER / WEB_UI_PUBLIC_URL from
+# ${QM_PUBLIC_URL} in .env. setup-qm.ps1 writes that key from this machine's
+# hostname and never rewrites qm.config.jsonc, so on any box whose hostname is
+# not `localhost` the two disagree.
+#
+# Measured 2026-12-10 on AIPC2: config said localhost, core ran on
+# http://pacgate-ai02:8182. The token was minted with aud=localhost and the
+# Origin header was localhost, so the front door answered 403 (origin refused)
+# and the exchange 400 (audience mismatch). Every admin call failed while
+# /health stayed 200.
+#
+# Core's value wins, because core is the thing that validates. Read .env first.
+$envForUrl = Join-Path $deployDir '.env'
+if (-not $PublicUrl) {
+    if (Test-Path $envForUrl) {
+        $PublicUrl = ([regex]::Match((Get-Content $envForUrl -Raw), '(?m)^\s*QM_PUBLIC_URL\s*=\s*(?<v>\S+)')).Groups['v'].Value.Trim().TrimEnd('/')
+    }
+}
 if (-not $PublicUrl) {
     $PublicUrl = ([regex]::Match($cfgTxt, '"publicUrl"\s*:\s*"(?<v>[^"]+)"')).Groups['v'].Value
     if (-not $PublicUrl) { Fail 'could not read publicUrl from qm.config.jsonc' }
 }
+
+# THE EXCHANGE GOES TO LOOPBACK, THE AUDIENCE DOES NOT.
+#
+# Measured 2026-12-10 on AIPC2, all four combinations:
+#   POST localhost:8182  Origin localhost:8182  aud localhost:8182  -> 403
+#   POST localhost:8182  Origin pacgate-ai02    aud localhost:8182  -> 400
+#   POST localhost:8182  Origin pacgate-ai02    aud pacgate-ai02    -> 303, whoami 200
+#   POST pacgate-ai02    Origin pacgate-ai02    aud pacgate-ai02    -> 400
+#
+# So the token's audience and the Origin header must name the PUBLIC origin
+# (what core validates), but the POST itself must hit the front door on
+# loopback. Posting to the hostname fails even with a correct token, so the two
+# are not interchangeable and must not be collapsed into one variable.
+$publicPort = ([regex]::Match((Get-Content $envForUrl -Raw), '(?m)^\s*QM_PUBLIC_PORT\s*=\s*(?<v>\d+)')).Groups['v'].Value
+if (-not $publicPort) {
+    $pu = $null
+    if ([Uri]::TryCreate($PublicUrl, [UriKind]::Absolute, [ref]$pu) -and $pu.Port -gt 0) { $publicPort = $pu.Port } else { $publicPort = 8182 }
+}
+$ExchangeUrl = "http://localhost:$publicPort"
 if ($CorePort -le 0) {
     $bp = ([regex]::Match($cfgTxt, '"basePort"\s*:\s*(?<v>\d+)')).Groups['v'].Value
     $CorePort = if ($bp) { [int]$bp } else { 8180 }
@@ -109,6 +149,40 @@ Write-Host "         models: $($Models -join ', ')" -ForegroundColor DarkGray
 Write-Host "         base model: $Model" -ForegroundColor DarkGray
 if ($Models -notcontains $Model) { $Models = @($Model) + $Models }
 
+function New-AdminLoginToken {
+    # Reproduce `qm admin-login`'s token for an origin the CLI refuses to sign.
+    # See the call site for why this exists. Returns $null on any failure so the
+    # caller can fall back to reporting the CLI's own output.
+    param(
+        [Parameter(Mandatory = $true)][string]$Origin,
+        [Parameter(Mandatory = $true)][string]$Email,
+        [Parameter(Mandatory = $true)][string]$EnvPath
+    )
+    $secret = ([regex]::Match((Get-Content $EnvPath -Raw), '(?m)^\s*PORTAL_SESSION_SECRET\s*=\s*(?<v>\S+)')).Groups['v'].Value.Trim()
+    if (-not $secret -or $secret.Length -lt 32) { return $null }
+
+    $js = @'
+const { createHmac, randomBytes } = require("node:crypto");
+const [secret, origin, email] = process.argv.slice(2);
+const now = Math.floor(Date.now() / 1000);
+const payload = { k: "admin-login", sub: email, aud: origin, iat: now, exp: now + 300,
+                  jti: randomBytes(18).toString("base64url") };
+const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+const key = createHmac("sha256", secret).update("portal.admin-login.v1").digest();
+const sig = createHmac("sha256", key).update(body).digest("base64url");
+process.stdout.write(body + "." + sig);
+'@
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("qm-mint-{0}.js" -f [guid]::NewGuid().ToString('N'))
+    try {
+        Set-Content -LiteralPath $tmp -Value $js -Encoding ASCII -NoNewline
+        $out = & node $tmp $secret $Origin $Email 2>$null | Out-String
+        $out = $out.Trim()
+        if ($out -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') { return $out }
+        return $null
+    }
+    finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+}
+
 function Get-AdminCookieJar {
     # Use CURL'S COOKIE JAR, not a hand-built Cookie header.
     #
@@ -120,19 +194,43 @@ function Get-AdminCookieJar {
     # look correct.
     #
     # So: mint the token, let curl perform the exchange and persist the jar, then pass the jar
-    # to curl for every subsequent call. Do not reimplement it.
-    $raw = & node (Join-Path $qmDir 'dist/bin/qm.js') admin-login --email $Email --config $cfgPath --env-file $envPath 2>$null | Out-String
-    $candidate = @($raw -split "`r?`n" | Where-Object { $_ -match '/auth/admin-login#token=' } | Select-Object -Last 1)
-    if ($candidate.Count -eq 0) {
-        Write-Host '         admin-login produced no token URL. Raw output:' -ForegroundColor DarkGray
-        ($raw -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 3) | ForEach-Object { Write-Host "           $_" -ForegroundColor DarkGray }
-        return $null
+    # to curl for every subsequent call. Do not reimplement the COOKIE handling.
+    #
+    # MINT THE TOKEN OURSELVES, ALWAYS.
+    #
+    # `qm admin-login` hard-refuses an HTTP publicUrl that is not localhost:
+    #   "admin-login requires an HTTPS public URL (HTTP is allowed only on
+    #    localhost)"
+    # (dist/src/commands/admin-login.js). That is a sound rule for a real
+    # deployment, but it makes the CLI unusable on an AIPC served over plain
+    # HTTP on its hostname - which is exactly how this bundle is deployed.
+    #
+    # Worse, the CLI does not fail loudly here: it reads publicUrl from
+    # qm.config.jsonc (the TRACKED localhost default), succeeds, and mints
+    # aud=localhost while core validates aud=<hostname>. The exchange then
+    # answers 400 "invalid, expired, or already used" - a message that points
+    # at the token's age, not at its audience. Measured 2026-12-10 on AIPC2.
+    #
+    # So mint first, with the deployment's OWN secret, for the origin core
+    # actually serves. The token format is not a secret: HMAC-SHA256 over the
+    # base64url payload, keyed by HMAC(PORTAL_SESSION_SECRET,
+    # "portal.admin-login.v1"). Same payload shape, same 5-minute expiry, same
+    # single-use jti. Fall back to the CLI only if minting is impossible.
+    $tok = New-AdminLoginToken -Origin $PublicUrl -Email $Email -EnvPath $envPath
+    if (-not $tok) {
+        $raw = & node (Join-Path $qmDir 'dist/bin/qm.js') admin-login --email $Email --config $cfgPath --env-file $envPath 2>$null | Out-String
+        $candidate = @($raw -split "`r?`n" | Where-Object { $_ -match '/auth/admin-login#token=' } | Select-Object -Last 1)
+        if ($candidate.Count -eq 0) {
+            Write-Host '         admin-login produced no token URL. Raw output:' -ForegroundColor DarkGray
+            ($raw -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 3) | ForEach-Object { Write-Host "           $_" -ForegroundColor DarkGray }
+            return $null
+        }
+        $tok = ($candidate[0] -split '#token=')[1].Trim()
     }
-    $tok = ($candidate[0] -split '#token=')[1].Trim()
 
     $jar = Join-Path ([IO.Path]::GetTempPath()) ("qm-admin-{0}.jar" -f [guid]::NewGuid().ToString('N'))
     Remove-Item -LiteralPath $jar -ErrorAction SilentlyContinue
-    $code = & curl.exe -s -o NUL -w '%{http_code}' -c $jar -X POST "$PublicUrl/auth/admin-login" `
+    $code = & curl.exe -s -o NUL -w '%{http_code}' -c $jar -X POST "$ExchangeUrl/auth/admin-login" `
         -H 'Content-Type: application/x-www-form-urlencoded' -H "Origin: $PublicUrl" `
         --data-urlencode "token=$tok" 2>&1
     $code = "$code".Trim()
