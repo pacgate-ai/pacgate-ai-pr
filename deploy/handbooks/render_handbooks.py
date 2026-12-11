@@ -169,7 +169,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--name",
-        choices=["all", "deer-flow", "qm", "aipc"],
+        choices=["all", "deer-flow", "qm", "aipc", "deployment-guide"],
         default="all",
         help="Which handbook to render (default: all)",
     )
@@ -194,8 +194,11 @@ def main() -> None:
         # regenerated, went stale on every version bump, and
         # test-pdf-freshness.ps1 went red with no tool to fix it.
     }
-    # "aipc" is handled by the dedicated loop below, not by `targets`.
-    names = list(targets) if args.name == "all" else ([] if args.name == "aipc" else [args.name])
+    # "aipc" and "deployment-guide" are handled by the dedicated loops below,
+    # not by `targets`.
+    names = list(targets) if args.name == "all" else (
+        [] if args.name in ("aipc", "deployment-guide") else [args.name]
+    )
     rendered: list[tuple[str, Path]] = []
     for name in names:
         md_path = targets[name]
@@ -223,6 +226,22 @@ def main() -> None:
             if delivery.parent.is_dir():
                 delivery.write_bytes(root_pdf.read_bytes())
                 print(f"Copied -> {delivery}")
+
+    # DEPLOYMENT-GUIDE.pdf had NO committed renderer at all. It was last written
+    # by hand in the 0.3.20 release commit, so every later edit to
+    # DEPLOYMENT-GUIDE.md left the PDF behind and test-pdf-freshness.ps1 went red
+    # with no tool to fix it - the same defect the AIPC handbook had before its
+    # dedicated loop was added above. Rendering it here closes that hole.
+    if args.name in ("all", "deployment-guide"):
+        guide_md = ROOT.parent / "DEPLOYMENT-GUIDE.md"
+        if not guide_md.exists():
+            print(f"[deployment-guide] source not found: {guide_md}")
+        else:
+            pdf = render_md(guide_md, chrome_exe, html_dir=ROOT)[1]
+            root_pdf = ROOT.parent / "DEPLOYMENT-GUIDE.pdf"
+            if pdf != root_pdf:
+                root_pdf.write_bytes(pdf.read_bytes())
+                print(f"Copied -> {root_pdf}")
 
 
 if __name__ == "__main__":

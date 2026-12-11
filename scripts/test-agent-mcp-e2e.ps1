@@ -38,7 +38,12 @@ param(
     [string]$NginxUrl    = 'http://localhost:8089',
     [string]$Email       = 'admin@pacgate-law.com',
     [string]$Password    = '',
-    [int]$TimeoutSec     = 300,
+    # Budget for the agent run. 300s was measured against cloud models; a local
+    # qwen4:35b-a3b turn spends ~140s in prompt eval before its first token
+    # (18k-token prompt at 126 tok/s) and a cold load adds ~80s, so 300s aborted
+    # legitimate local runs and reported them as "the tool loop is broken".
+    # Measured 2026-12-11: the same run completes in ~600s locally.
+    [int]$TimeoutSec     = 900,
     [string]$ServerFile  = 'deploy/pacgate-mcp/server.py'
 )
 

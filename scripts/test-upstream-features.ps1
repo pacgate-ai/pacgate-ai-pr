@@ -29,7 +29,14 @@ param(
     # a plain run must not restart the stack.
     [switch]$SchedulerProfile,
     # Where nginx fronts the stack.
-    [string]$NginxUrl = 'http://localhost:8089'
+    [string]$NginxUrl = 'http://localhost:8089',
+    # Budget for a round trip that drives a real agent run. 300s was measured
+    # against cloud models; a local qwen4:35b-a3b turn spends ~140s in prompt
+    # eval before its first token (18k-token prompt at 126 tok/s) and a cold
+    # load adds ~80s, so 300s aborted legitimate local runs and reported them as
+    # "the feature does not work". Measured 2026-12-11: the same round trip
+    # completes in ~600s locally.
+    [int]$RunTimeoutSec = 900
 )
 
 $ErrorActionPreference = 'Continue'
@@ -238,7 +245,7 @@ function Invoke-GuardrailRoundTrip {
         input   = @{ messages = @(@{ role = 'user'; content = 'Call pacgate_pacgate_reset_sanitization on document 00000000-0000-0000-0000-000000000000. If it is refused, reply exactly REFUSED then quote the reason.' }) }
         context = @{ thread_id = $thread.thread_id }
     } | ConvertTo-Json -Depth 10 -Compress
-    $r = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads/$($thread.thread_id)/runs/wait" -Headers $h -WebSession $df.Session -Body $body -ContentType 'application/json' -TimeoutSec 300
+    $r = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads/$($thread.thread_id)/runs/wait" -Headers $h -WebSession $df.Session -Body $body -ContentType 'application/json' -TimeoutSec $RunTimeoutSec
     $reply = (($r.messages | Where-Object { $_.type -eq 'ai' } | Select-Object -Last 1).content) -as [string]
     if ($reply -notmatch 'REFUSED|denied|not allowed|guardrail') {
         return "FAIL the gateway did not refuse the denied tool: $($reply.Substring(0, [Math]::Min(200, $reply.Length)))"
@@ -311,7 +318,7 @@ print(",".join(names))
                 subagent_enabled = $true
             }
         } | ConvertTo-Json -Depth 12 -Compress
-        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 300
+        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $RunTimeoutSec
         $batches = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches?limit=5" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
     }
     catch { return "FAIL could not drive a run: $($_.Exception.Message)" }

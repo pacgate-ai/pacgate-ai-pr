@@ -43,7 +43,9 @@
 # WHAT IS ASSERTED
 #   P1  the prompt names `markitdown` as the way to read a document
 #   P2  the prompt states the reader is already installed / needs no install
-#   P3  the prompt warns that `pip install` does not work (offline)
+#   P3  the prompt warns that `pip install` is not a viable path at run time
+#       (it stalls past the idle watchdog). NOT that the machine is offline -
+#       see the 2026-12-10 correction below.
 #   P4  the prompt tells the agent to prefer the pre-converted `.md`
 #   P5  the prompt does not merely say ".md is available" without naming a tool
 #       (the exact wording that failed)
@@ -87,11 +89,24 @@ $saysInstalled = $text -match '(?i)markitdown[^\n]{0,200}(already|pre-?installed
 Check 'P2 prompt states the reader is already installed' $saysInstalled `
     "without this the agent treats a missing import as a setup problem and tries to install"
 
-# ── P3: pip install must be called out as not working ────────────────────────
+    # ── P3: pip install must be called out as not viable at run time ─────────────
+    #
+    # CORRECTED 2026-12-11. This assertion used to require the prompt to say the
+    # machine is OFFLINE. Commit 3427821 (2026-12-10) deliberately removed that
+    # claim because it was measurably false - the container reaches pypi.org - and
+    # because the false premise made the agent give up on tasks it could do. The
+    # gate was never updated with it, so it has been red ever since while the
+    # prompt was correct.
+    #
+    # The invariant that actually matters is unchanged and is what the original
+    # incident was about: the agent must not reach for `pip install` during a run,
+    # because it does not fail fast and outlives the idle watchdog. So assert THAT,
+    # and accept either justification (offline OR slow/stalling) - the prohibition
+    # is the requirement, the reason is context.
 $warnsPip = $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}pip install' `
-    -or $text -match '(?i)pip install[^\n]{0,120}(offline|no (network|egress)|will (hang|fail|stall)|not available|unavailable)'
-Check 'P3 prompt warns that pip install does not work offline' $warnsPip `
-    "pip install on an offline AIPC stalls until the 420s idle watchdog aborts the run; the agent must be told, because it reaches for pip by default"
+    -or $text -match '(?i)pip install[^\n]{0,160}(offline|no (network|egress)|will (hang|fail|stall)|not available|unavailable|does not fail fast|retries index|outlives)'
+    Check 'P3 prompt warns that pip install is not viable at run time' $warnsPip `
+    "pip install on an AIPC stalls until the 420s idle watchdog aborts the run; the agent must be told, because it reaches for pip by default"
 
 # ── P4: prefer the pre-converted .md ──────────────────────────────────────────
 $prefersMd = $text -match '(?i)(prefer|use|read)[^\n]{0,120}\.md' `

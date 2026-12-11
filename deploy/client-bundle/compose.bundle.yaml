@@ -200,6 +200,17 @@ services:
       # frozen mid-run with zero user-visible output (run c2a0ced4 evidence in
       # .env comments). Value comes from .env: DEERFLOW_TITLE_INVOKE_TIMEOUT_S.
       DEERFLOW_TITLE_INVOKE_TIMEOUT_S: ${DEERFLOW_TITLE_INVOKE_TIMEOUT_S:-8}
+      # Pacgate (local-model idle fix 2026-12-11): the stream idle watchdog aborts
+      # a run that emits no astream output for 420s. That default was measured
+      # against cloud models; a local qwen4:35b-a3b turn on this hardware spends
+      # ~140s in prompt eval alone (18k-token prompt at 126 tok/s) before the
+      # first token, and a cold load adds ~80s, so a legitimate local turn can
+      # cross 420s with nothing to stream. Measured 2026-12-11: run d33e2030 died
+      # at exactly 421s having produced zero tokens, while the same prompt
+      # answered in 97s directly against Ollama. 1200s covers a cold load plus a
+      # full prompt eval plus generation; it is a liveness bound, not a cost
+      # bound - token_budget still caps spend.
+      DEERFLOW_STREAM_IDLE_TIMEOUT_S: ${DEERFLOW_STREAM_IDLE_TIMEOUT_S:-1200}
       # Pacgate (security fix 2026-10-14): arm the one-time setup-token gate on
       # POST /api/v1/auth/initialize. See compose.prod.yaml for the full reasoning
       # and the 2026-10-14 measurement; the two files must stay in step.

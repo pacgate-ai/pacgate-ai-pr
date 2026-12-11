@@ -28,7 +28,14 @@ param(
     # the gate reports CANNOT CHECK (exit 2) instead of failing - see below.
     [string]$Password = '',
     [string]$Model = 'gemma4-12b-local',
-    [int]$TimeoutSec = 420
+    # Budget for the generation round trip. 420s matched the stream idle watchdog
+    # default, which was itself measured against cloud models; a local
+    # qwen4:35b-a3b turn spends ~140s in prompt eval before its first token and a
+    # cold load adds ~80s. Measured 2026-12-11: 102.8s warm, and the run died at
+    # exactly 421s before the watchdog was raised. Keep this ABOVE the watchdog
+    # (DEERFLOW_STREAM_IDLE_TIMEOUT_S, now 1200) so the server's own diagnosis
+    # surfaces instead of a client-side timeout.
+    [int]$TimeoutSec = 1500
 )
 
 # deer-flow has a SEPARATE identity store from pacgate-api, so .env's
