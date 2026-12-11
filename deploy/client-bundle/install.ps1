@@ -3762,7 +3762,18 @@ if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
         # 8181 as the portal, 8182/8183 as proxied children, and Mailpit on 8025 for
         # magic links. All four are gone, so the operator was told to open a port
         # that answers nothing and to wait for mail that is never sent.
-        $qmSignIn = 'http://localhost:8182'
+        # The fallback must NOT be localhost. The portal enforces ONE origin - the
+        # one in QM_PUBLIC_URL - and refuses every other host with
+        # "cross-origin request refused" (403). Measured 2026-12-11: a browser at
+        # http://localhost:8182 gets 403 on the sign-in POST while the same
+        # credentials at http://pacgate-ai02:8182 return 302. Printing localhost
+        # as the default therefore hands the operator a URL that cannot sign in,
+        # and the 403 reads as a broken credential rather than a wrong host.
+        #
+        # The .env read below is the real source; this fallback only applies when
+        # .env is absent (a first install before setup-qm.ps1 has staged it), and
+        # in that case the machine's own name is the host setup-qm.ps1 will write.
+        $qmSignIn = "http://$($env:COMPUTERNAME.ToLower()):8182"
         $qmEnvForUrl = Join-Path $PSScriptRoot 'qm-pacgate/.env'
         if (Test-Path $qmEnvForUrl) {
             $mQm = [regex]::Match((Get-Content $qmEnvForUrl -Raw), '(?m)^\s*QM_PUBLIC_URL\s*=\s*(\S+)')
