@@ -17,7 +17,16 @@ description: Build a branded Word/PowerPoint/Excel deliverable with officecli us
 
 # Deliverable documents (docx / xlsx / pptx, plus HTML)
 
-Three failure modes this skill exists to prevent:
+**A Word deliverable is TWO files: `<name>.docx` AND `<name>.pdf`.** The PDF is
+not a proof, not a preview, and not optional. It is the copy the client prints
+and the one that cannot break. Every run that delivered only the `.docx` was
+incomplete, and four of them on 2026-12-11 reported success anyway.
+
+The PDF you render to check the layout IS the deliverable - same file, same
+name. Do not render a `proof.pdf` and then treat it as scratch: name it
+`<name>.pdf` from the start, look at its pages, and deliver it.
+
+Four failure modes this skill exists to prevent:
 
 1. **The probe loop.** Running `officecli help` / `officecli query` /
    `officecli view` dozens of times to "discover" the tool, then never building
@@ -38,10 +47,15 @@ Three failure modes this skill exists to prevent:
 3. **The stale delivery.** `cp` to `outputs/` and then another edit, then the
    step limit - the user keeps the old bytes. Deliver last, atomically, and
    re-deliver if you touch the file again.
+4. **The half delivery.** The `.docx` reaches `outputs/` and the `.pdf` does
+   not, because the PDF was named differently, was never built, or was judged
+   "just a proof". The delivery script in step 7 refuses to pass unless both
+   files are present and byte-identical to the workspace copies. Run it; do not
+   hand-write the copy.
 
 ## The whole job in one recipe
 
-Do these five steps in order. Do not interleave inspection with creation.
+Do these six steps in order. Do not interleave inspection with creation.
 
 1. **Write the Markdown source** with `write_file` to `/mnt/user-data/workspace/<name>.md`.
    ATX headings (`#`..`####`), blank line between blocks, GFM pipe tables.
@@ -191,6 +205,33 @@ Do these five steps in order. Do not interleave inspection with creation.
    until opened in Word. That is expected, not a defect - say so when you
    deliver. Do not try to pre-render it.
 
+6. **Produce `<name>.pdf` - the second deliverable.** This is a step of the
+   recipe, not an optional extra, and the file is not a scratch proof. The
+   delivery script in step 7 refuses to pass unless `<name>.docx` and
+   `<name>.pdf` both exist with the same stem.
+
+   ```bash
+   officecli view /mnt/user-data/workspace/<name>.docx html -o /mnt/user-data/workspace/<name>.html
+   weasyprint /mnt/user-data/workspace/<name>.html /mnt/user-data/workspace/<name>.pdf
+   ls -la /mnt/user-data/workspace/<name>.pdf
+   ```
+
+   Name it `<name>.pdf` - the SAME stem as the `.docx`. Measured 2026-12-11
+   (thread f5bc7c61): the agent rendered `proof.pdf`, then ran the delivery
+   block, which looks for `<name>.pdf`. Nothing matched, so only the `.docx`
+   was delivered and the run reported success. A proof under a different name
+   is not a deliverable.
+
+   **Do not describe this file as "for verification only".** Measured
+   2026-12-11 (thread d6610425): the run rendered the PDF, checked its pages,
+   then wrote "PDF 校对版仅用于核验，未随附交付" - "the PDF proof is for
+   verification only, not delivered" - and shipped the `.docx` alone. That
+   sentence is the defect. The PDF you just checked IS the deliverable; there
+   is no second PDF to make.
+
+   This is also the print proof - see the next section for what it does and
+   does not prove. Render the pages and look at them before delivering.
+
 
 ## Asking "how does it look when printed?" - do this, it works
 
@@ -263,20 +304,92 @@ What to do, in order, and then STOP:
 4. Report the two caveats (font substitution, Word-only fields) and stop.
 
 The delivery command, run only when the files are final - it stages to a
-temporary name and renames, so you cannot leave a half-written file behind:
+temporary name and renames, so you cannot leave a half-written file behind.
 
-```bash
-OUT=/mnt/user-data/outputs
-W=/mnt/user-data/workspace
-mkdir -p "$OUT"
-cp "$W/<name>.docx" "$OUT/.<name>.docx.tmp" && mv -f "$OUT/.<name>.docx.tmp" "$OUT/<name>.docx"
-cp "$W/<name>.pdf"  "$OUT/.<name>.pdf.tmp"  && mv -f "$OUT/.<name>.pdf.tmp"  "$OUT/<name>.pdf"
-ls -la "$OUT/<name>.docx" "$OUT/<name>.pdf"
-md5sum "$W/<name>.docx" "$OUT/<name>.docx"   # the two hashes MUST match
+**WRITE THE PATHS OUT IN FULL. DO NOT USE SHELL VARIABLES.**
+
+Measured 2026-12-11 (thread 56a46c35): the previous version of this block set
+`OUT=/mnt/user-data/outputs` and then used `"$OUT/<name>.docx"`. The sandbox
+guard rejects any `$VAR/...` path because the variable's value is unknown to it
+(`sandbox/tools.py`, `_SHELL_VARIABLE_PATH_PATTERN`), so the whole command died
+with:
+
+    Error: Unsafe absolute paths in command: $OUT/.<name>.docx.tmp, $OUT/<name>.docx
+
+The agent then delivered the `.docx` alone and silently dropped the `.pdf` - the
+PDF was built and correct in `workspace/`, it just never reached `outputs/`.
+A literal path is accepted; a variable is not. There is no `$PWD` escape here
+either, because `$PWD` is only exempt when the command does not rebind it.
+
+**Use the delivery script. Do not hand-write the `cp` lines.**
+
+Four separate runs on 2026-12-11 delivered the `.docx` and dropped the PDF, each
+for a different reason: a rejected `$VAR` path, a PDF named `proof.pdf` instead
+of `<name>.pdf`, a `.docx` renamed to a Chinese title while the PDF kept the
+ASCII stem, and a run that delivered the figure PNG instead of the PDF. Prose
+warnings did not stop any of them, because each run found a locally reasonable
+way to deliver one file and call it done.
+
+So the check is a script, and it fails loudly. Write it once with `write_file` to
+`/mnt/user-data/workspace/deliver.py`, then run it with the document's stem:
+
+```python
+import hashlib, os, shutil, sys
+
+# Self-locating: this file lives in <thread>/user-data/workspace/, and the
+# delivery target is its sibling <thread>/user-data/outputs/. Deriving both
+# from __file__ means no /mnt/user-data path has to survive the sandbox's
+# command rewriting, which only rewrites the command line, not file contents.
+W = os.path.dirname(os.path.abspath(__file__))
+O = os.path.join(os.path.dirname(W), "outputs")
+stem = sys.argv[1]
+os.makedirs(O, exist_ok=True)
+
+def md5(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+delivered = []
+for ext in (".docx", ".pdf"):
+    src = os.path.join(W, stem + ext)
+    if not os.path.exists(src):
+        sys.exit("MISSING: %s - build it before delivering" % src)
+    tmp = os.path.join(O, "." + stem + ext + ".tmp")
+    dst = os.path.join(O, stem + ext)
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+    if md5(src) != md5(dst):
+        sys.exit("STALE: %s differs from %s - re-run after the last edit" % (dst, src))
+    delivered.append(dst)
+
+for p in delivered:
+    print("%10d  %s" % (os.path.getsize(p), p))
+print("DELIVERED %d FILES" % len(delivered))
 ```
 
-Then call `present_files` on both paths. A file in `workspace/` is invisible to
-the user - it is not delivered until it is in `outputs/` and presented.
+Run it as `python3 /mnt/user-data/workspace/deliver.py <name>`. It exits non-zero
+and names the missing file if either one is absent, and it verifies the hash
+after the copy. **A non-zero exit means the job is not done** - go back to step 6
+and produce the PDF, then run it again.
+
+Verified on this stack 2026-12-11: the success path printed both files and
+`DELIVERED 2 FILES`; the missing-file path exited non-zero with
+`MISSING: .../nonexistent.docx - build it before delivering`.
+
+Then call `present_files` on **both** paths it printed. A file in `workspace/` is
+invisible to the user - it is not delivered until it is in `outputs/` and
+presented. Delivering only the `.docx` is an incomplete delivery, not a partial
+success: the PDF is the artifact that cannot break, and it is the one the client
+prints.
+
+**The figure PNG is not a deliverable.** Measured 2026-12-11 (thread 39821e35):
+the run delivered `<name>.docx` plus the flowchart PNG and no PDF. A figure is
+embedded in the document; presenting it separately is not a substitute for the
+PDF and does not satisfy this step. `present_files` takes exactly the two paths
+the script printed.
 
 If you edit the document **after** delivering, you must re-run the delivery
 commands and `present_files` again. `present_files` does not track the file; it
