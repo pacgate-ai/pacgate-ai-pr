@@ -134,6 +134,16 @@ $gates = @(    'scripts/test-install-render.ps1'
     # (when the container is the 2.2.0 build) probes the live clamp. The retired
     # back-port file is retained on disk only because the live container mounts it.
     'scripts/test-recursion-budget.ps1'
+    # The recursion ceiling is a backstop, not the budget - so what happens when
+    # it fires matters as much as the number. Upstream added the delivery
+    # backstop (worker.py `_backstop_deliver_files`) and its 29-assertion test in
+    # a81b0eba but never registered the test, so nothing in the suite would have
+    # noticed the rule inverting. It already inverted once: the first version
+    # preferred "named" files and dropped report.pdf - the real 561 KB
+    # deliverable - while shipping docx_proof.html. The test replays that exact
+    # workspace file mix. Wrapper because the suite launches gates with
+    # `pwsh -File` and the test is Python.
+    'scripts/test-delivery-backstop.ps1'
     # OfficeCLI is the document-generation binary: it is what makes .docx/.xlsx/
     # .pptx deliverables possible, and document generation is this product's
     # primary job. Measured 2026-12-10: the skill documented 1.0.164 while the

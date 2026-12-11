@@ -69,8 +69,8 @@ $bakedCfg  = 'deploy/deer-flow-pacgate/config.yaml'
 $prod      = 'deploy/client-bundle/compose.prod.yaml'
 $bundle    = 'deploy/client-bundle/compose.bundle.yaml'
 $dockerfile = 'deploy/deer-flow-pacgate/Dockerfile'
-$expectedDefault  = 1000
-$expectedCeiling  = 2000
+$expectedDefault  = 2000
+$expectedCeiling  = 3000
 
 Write-Host '=== recursion budget: v2.2.0 clamp semantics ===' -ForegroundColor Cyan
 Write-Output ''
@@ -93,6 +93,68 @@ Assert-That ($k.Default -eq $expectedDefault) "baked recursion_limit is $expecte
 Assert-That ($k.Ceiling -eq $expectedCeiling) "baked max_recursion_limit is $expectedCeiling (got $($k.Ceiling))"
 Assert-That ($b.Default -eq $k.Default -and $b.Ceiling -eq $k.Ceiling) 'bundle and baked configs agree (no drift between dev and shipped image)'
 Assert-That ($b.Ceiling -ge $b.Default) 'the ceiling is not below the default (that would silently shrink the budget)'
+
+# ── 1b. the LEAD agent has a token budget ─────────────────────────────────
+# Guards the 2026-12-10 defect: `token_budget` lived only under `subagents:`, and
+# TokenBudgetConfig.enabled defaults to False, so the run that builds the
+# document had no cost ceiling while child runs had a 200k one. Measured cost of
+# that gap: 32.4M tokens on a single thread across five killed runs.
+Write-Host '1b. the lead agent has a live per-run token budget' -ForegroundColor White
+function Get-LeadBudget($path) {
+    $t = if (Test-Path $path) { Get-Content -LiteralPath $path -Raw } else { '' }
+    # Top-level key only: no leading whitespace.
+    $block = if ($t -match '(?ms)^token_budget:\s*\n((?:[ \t]+.*\n)+)') { $Matches[1] } else { '' }
+    $enabled = $block -match '(?m)^\s*enabled:\s*true\b'
+    $max = if ($block -match '(?m)^\s*max_tokens:\s*(\d+)') { [int]$Matches[1] } else { 0 }
+    return @{ Enabled = $enabled; MaxTokens = $max }
+}
+foreach ($cfg in @($bundleCfg, $bakedCfg)) {
+    $lb = Get-LeadBudget $cfg
+    Assert-That $lb.Enabled "$cfg sets a top-level token_budget.enabled: true (lead agent is capped)"
+    # 200k (the middleware default) is only ~6 turns at the ~31k/turn measured on
+    # this box, so it would abort document builds instead of bounding cost.
+    Assert-That ($lb.MaxTokens -ge 1000000) "$cfg lead-agent token_budget.max_tokens is at least 1,000,000 (got $($lb.MaxTokens))"
+}
+
+# ── 1c. the RENDERED AIPC profile carries the budget ──────────────────────
+# Guards the gap that no gate covered until 2026-12-10.
+#
+# `deer-flow-config.aipc-32g.yaml` is gitignored and generated at install time by
+# render-model-profile.ps1 from the tracked `deer-flow-config.yaml`. That is the
+# correct design (a machine-local model picker must not drift into the repo), but
+# it means this gate suite's other checks - which read the tracked files - say
+# nothing about what a 32 GB AIPC actually runs. test-model-profile-install.ps1
+# stubs the renderer with `Copy-Item`, so even that never exercised the real one.
+#
+# What this asserts: rendering the tracked config through the REAL renderer
+# yields the same budget values, i.e. an AIPC install and an AIPC -Update both
+# land on 2000/3000 plus a live 2M lead-agent cap. A future edit that added the
+# keys to the tracked file but broke the renderer's pass-through would show up
+# here and nowhere else.
+Write-Host '1c. the rendered Aipc32 profile carries the same budget' -ForegroundColor White
+$renderer = Join-Path $PSScriptRoot '../deploy/client-bundle/render-model-profile.ps1'
+$trackedConfig = Join-Path $PSScriptRoot '../deploy/client-bundle/deer-flow-config.yaml'
+if ((Test-Path $renderer) -and (Test-Path $trackedConfig)) {
+    $rendered = Join-Path ([IO.Path]::GetTempPath()) ("aipc-budget-{0}.yaml" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $renderLog = & powershell -NoProfile -ExecutionPolicy Bypass -File $renderer `
+            -Profile Aipc32 -SourceConfig $trackedConfig -OutputPath $rendered 2>&1
+        $renderOk = (Test-Path $rendered) -and ((Get-Content -LiteralPath $rendered -Raw).Length -gt 1000)
+        Assert-That $renderOk 'the real renderer produced an Aipc32 config'
+        if ($renderOk) {
+            $r = Get-Budget $rendered
+            Assert-That ($r.Default -eq $expectedDefault) "rendered Aipc32 recursion_limit is $expectedDefault (got $($r.Default))"
+            Assert-That ($r.Ceiling -eq $expectedCeiling) "rendered Aipc32 max_recursion_limit is $expectedCeiling (got $($r.Ceiling))"
+            $rlb = Get-LeadBudget $rendered
+            Assert-That $rlb.Enabled 'rendered Aipc32 has a top-level lead-agent token_budget'
+            Assert-That ($rlb.MaxTokens -ge 1000000) "rendered Aipc32 lead-agent budget is at least 1,000,000 (got $($rlb.MaxTokens))"
+        }
+    } finally {
+        Remove-Item -LiteralPath $rendered -ErrorAction SilentlyContinue
+    }
+} else {
+    Skip-That 'rendered Aipc32 profile' "renderer or tracked config missing (renderer=$(Test-Path $renderer), config=$(Test-Path $trackedConfig))"
+}
 Write-Output ''
 
 # ── 2. the deleted patch is really gone ───────────────────────────────────
@@ -167,7 +229,7 @@ for label, payload in [
         $text = ($out | Out-String)
         $ceiling = $expectedCeiling
         $defaultV = $expectedDefault
-        # The chat UI sends 1000. 1000 is BELOW the 2000 ceiling, so the correct
+        # The chat UI sends 1000. 1000 is BELOW the 3000 ceiling, so the correct
         # result is 1000 unchanged - asserting a clamp here would only re-test the
         # over-ceiling case that follows. What this pins is that the UI value is
         # neither raised nor silently replaced by the default.
