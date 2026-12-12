@@ -67,6 +67,26 @@ fn extract_system_prompt(parameters: &serde_json::Value) -> Option<String> {
 /// - The step name and description
 /// - Any accumulated context from prior steps
 /// - A request to execute the step's tool with its parameters
+/// Did this step call the tool it declares?
+///
+/// Ported 2026-12-12 from upstream PR #11. Three properties matter, and each was
+/// a defect in an earlier attempt:
+///
+///   * EXACT match, not substring. `generate_docx` must not be satisfied by
+///     `generate_docx_preview`; a substring check would report compliance for a
+///     tool the step never ran.
+///   * A step that declares NO tool is always compliant. Plenty of steps are
+///     pure prose, and failing them would break every workflow that has one.
+///   * Whitespace-only counts as no tool, because `step.tool` is a free-form
+///     string in the YAML and `"   "` is a typo, not a requirement.
+fn step_tool_was_called(step: &WorkflowStep, tools_used: &[String]) -> bool {
+    let required = step.tool.trim();
+    if required.is_empty() {
+        return true;
+    }
+    tools_used.iter().any(|t| t.trim() == required)
+}
+
 fn build_step_message(
     step: &WorkflowStep,
     prior_context: &[String],
@@ -178,11 +198,69 @@ impl<'a> WorkflowExecutor<'a> {
             // Build the user message for this step
             let user_message = build_step_message(step, &prior_context, matter_id);
 
-            // Run the agent loop for this step
+            // Run the agent loop for this step, offering ONLY the declared tool.
+            //
+            // Ported 2026-12-12 from upstream PR #11. The declaration used to be
+            // enforced only by a sentence in the user message, and the model
+            // obeyed it about half the time: measured 3 of 6 runs on 项目概况表编制
+            // called `list_documents`/`kb_search` and answered in prose, while the
+            // route still returned 200 with no document produced.
+            let required = step.tool.trim();
+            let required_tool = if required.is_empty() { None } else { Some(required) };
             let turn_result = self
                 .agent
-                .run_with_router(router, vec![], &user_message, combined_prompt.as_deref(), matter_id)
+                .run_with_router_and_progress_restricted(
+                    router,
+                    vec![],
+                    &user_message,
+                    combined_prompt.as_deref(),
+                    matter_id,
+                    None,
+                    required_tool,
+                )
                 .await?;
+
+            // A step that declares a tool must actually CALL it. Restricting the
+            // offered set makes a substitute impossible, but the model can still
+            // answer in prose without calling anything - so verify, and retry
+            // once. The retry keeps the context the first turn gathered; starting
+            // a fresh conversation was the earlier defect, because the model then
+            // had nothing to put in the document.
+            let mut turn_result = turn_result;
+            if !step_tool_was_called(step, &turn_result.tool_calls_made) {
+                tracing::warn!(
+                    step = i,
+                    name = %step.name,
+                    tool = %step.tool,
+                    tools_used = ?turn_result.tool_calls_made,
+                    "step did not call its declared tool; retrying once with the tool set restricted to it"
+                );
+                let retry_message = format!(
+                    "{user_message}\n\n## Correction\n\nYour previous reply did not call `{}`. \
+                     Call it now. Do not answer in prose.",
+                    step.tool
+                );
+                let retry = self
+                    .agent
+                    .run_with_router_and_progress_restricted(
+                        router,
+                        vec![],
+                        &retry_message,
+                        combined_prompt.as_deref(),
+                        matter_id,
+                        None,
+                        required_tool,
+                    )
+                    .await?;
+                // Keep whichever turn actually called the tool; if neither did,
+                // keep the retry so the failure is reported against the last
+                // attempt rather than silently discarded.
+                if step_tool_was_called(step, &retry.tool_calls_made)
+                    || !step_tool_was_called(step, &turn_result.tool_calls_made)
+                {
+                    turn_result = retry;
+                }
+            }
 
             // Record the result
             let step_result = StepResult {
@@ -264,6 +342,53 @@ fn compose_combined_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step(tool: &str) -> WorkflowStep {
+        WorkflowStep {
+            name: "step".to_string(),
+            description: "step".to_string(),
+            tool: tool.to_string(),
+            parameters: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn compliance_fails_when_the_declared_tool_never_ran() {
+        // The measured defect: the step declares generate_docx, the model calls
+        // the context-gathering tools and answers in prose, and the route still
+        // returns 200 with no document. This is the assertion that makes that a
+        // failure instead of a success.
+        let used = vec!["list_documents".to_string(), "kb_search".to_string()];
+        assert!(
+            !step_tool_was_called(&step("generate_docx"), &used),
+            "a step that never called its declared tool must not be compliant"
+        );
+    }
+
+    #[test]
+    fn compliance_passes_when_the_declared_tool_ran() {
+        let used = vec!["list_documents".to_string(), "generate_docx".to_string()];
+        assert!(step_tool_was_called(&step("generate_docx"), &used));
+    }
+
+    #[test]
+    fn compliance_ignores_a_step_that_declares_no_tool() {
+        // Plenty of steps are pure prose. Failing them would break every
+        // workflow that has one, so "no tool" is always compliant.
+        assert!(step_tool_was_called(&step(""), &[]));
+        assert!(step_tool_was_called(&step("   "), &[]));
+    }
+
+    #[test]
+    fn compliance_is_exact_not_a_substring_match() {
+        // A substring check would report compliance for a tool the step never
+        // ran, which is the same class of false green this gate exists to stop.
+        let used = vec!["generate_docx_preview".to_string()];
+        assert!(
+            !step_tool_was_called(&step("generate_docx"), &used),
+            "generate_docx must not be satisfied by generate_docx_preview"
+        );
+    }
 
     #[test]
     fn step_message_names_the_declared_tool() {

@@ -1115,6 +1115,47 @@ impl AgentLoop {
             matter_id,
             progress,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// The same turn, with the offered tool set RESTRICTED to one tool.
+    ///
+    /// WHY THIS EXISTS (ported 2026-12-12 from upstream PR #11). A workflow step
+    /// declares the tool it exists to run, but that declaration was enforced only
+    /// by a sentence in the user message. Measured on 项目概况表编制: the model
+    /// called `list_documents, kb_search` and answered in prose instead of
+    /// calling `generate_docx`, on 3 of 6 runs. A corrective retry recovered some
+    /// but not all of them, because the substitute tools were still on the menu -
+    /// the model kept choosing them.
+    ///
+    /// Removing the substitutes is the difference between asking and preventing.
+    /// When `required_tool` is set, the model is offered exactly that tool, so
+    /// "call something else" is not an available action.
+    ///
+    /// `None` keeps the full tool set, which is what every non-workflow caller
+    /// (chat, AG-UI) wants.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_router_and_progress_restricted(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
+        required_tool: Option<&str>,
+    ) -> Result<AgentTurnResult> {
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            progress,
+            None,
+            required_tool,
         )
         .await
     }
@@ -1146,6 +1187,7 @@ impl AgentLoop {
             Some(&context.matter_id),
             None,
             Some(&control),
+            None,
         )
         .await
     }
@@ -1159,9 +1201,37 @@ impl AgentLoop {
         matter_id: Option<&MatterId>,
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
         control: Option<&DurableRunControl<'_>>,
+        required_tool: Option<&str>,
     ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
-        let tools = tool_definitions();
+        // A workflow step that declares a tool gets ONLY that tool offered.
+        // Asking in prose is not enough: measured 3 of 6 runs on 项目概况表编制
+        // still chose `list_documents`/`kb_search` while `generate_docx` was
+        // merely requested. An empty or whitespace name means "no restriction".
+        let tools = match required_tool.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(required) => {
+                let all = tool_definitions();
+                let kept: Vec<_> = all
+                    .into_iter()
+                    .filter(|t| t.function.name == required)
+                    .collect();
+                if kept.is_empty() {
+                    // The step names a tool this build does not offer. Offering
+                    // nothing would make the turn fail with no explanation, so
+                    // fall back to the full set and let the compliance check
+                    // report the mismatch by name.
+                    tracing::warn!(
+                        required_tool = required,
+                        "workflow step declares a tool that is not in the offered set; \
+                         keeping the full tool list so the failure is reported, not silent"
+                    );
+                    tool_definitions()
+                } else {
+                    kept
+                }
+            }
+            None => tool_definitions(),
+        };
 
         let mut messages = self.convert_history(&history);
 
