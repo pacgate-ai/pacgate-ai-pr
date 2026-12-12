@@ -2178,6 +2178,40 @@ async def run_agent(
                 pre_run_snapshot=pre_run_workspace_snapshot,
             )
             delivery_error = _delivery_error(delivery_content)
+            # A CAPPED run gets the same last-mile rescue as a recursion-capped
+            # one, and for the same reason: it is out of budget by definition, so
+            # no prompt rule can make it call present_files now.
+            #
+            # Measured 2026-12-12 (thread ab4aa2f3, runs 7fc1d8f1 and 217e5fd3):
+            # both runs wrote a complete .docx/.pdf/.html into workspace, both
+            # were stopped by the token budget at ~2.03M, and both were then
+            # marked `error` with "Artifact delivery incomplete: no produced
+            # output artifact was presented" - while the finished files sat one
+            # copy away. The backstop existed but was reachable only from the
+            # GraphRecursionError handler below, so a budget stop never got it.
+            #
+            # The user-visible result was the worst possible one: the run looked
+            # like a total failure and the deliverables were invisible, even
+            # though the same thread had already delivered successfully once.
+            if delivery_error and stop_reason in _GOAL_RUN_HARD_STOP_REASONS:
+                backstop_delivered = await asyncio.to_thread(
+                    _backstop_deliver_files,
+                    thread_id,
+                    user_id=workspace_changes_user_id,
+                )
+                if backstop_delivered:
+                    logger.warning(
+                        "Delivery backstop rescued %s for capped run %s (stop_reason=%s)",
+                        ", ".join(backstop_delivered),
+                        run_id,
+                        stop_reason,
+                    )
+                    delivery_content = {
+                        **delivery_content,
+                        "backstop_delivered": backstop_delivered,
+                        "satisfied": True,
+                    }
+                    delivery_error = None
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
                 RunStatus.error if delivery_error else RunStatus.success,
