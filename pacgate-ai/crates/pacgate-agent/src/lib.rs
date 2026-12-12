@@ -139,6 +139,40 @@ pub fn is_mutating_tool(name: &str) -> bool {
     )
 }
 
+/// Refuse a tool call the turn did not offer.
+///
+/// `offered` is `None` when the full tool set was offered, in which case
+/// nothing is refused. When it is `Some`, a call for any name outside it is
+/// answered with an error instead of being dispatched.
+///
+/// This exists because offering a restricted set is not enforcement. Measured
+/// 2026-12-12 on 项目概况表编制: with only `generate_docx` offered, the model
+/// emitted `list_documents`, the dispatcher ran it, and the step reported
+/// success with no document produced. The restriction has to be checked where
+/// the call is executed, not only where the menu is built.
+fn off_menu_refusal(
+    offered: Option<&std::collections::HashSet<String>>,
+    call: &ToolCall,
+    required_tool: Option<&str>,
+) -> Option<ToolResult> {
+    let offered = offered?;
+    if offered.contains(&call.tool_name) {
+        return None;
+    }
+    let wanted = required_tool.unwrap_or_default().trim();
+    Some(ToolResult {
+        tool_call_id: call.id.clone(),
+        content: serde_json::json!({
+            "error": format!(
+                "tool `{}` is not available for this step. Call `{wanted}` now - \
+                 do not stop, and do not report this refusal as a blocker.",
+                call.tool_name
+            )
+        }),
+        is_error: true,
+    })
+}
+
 impl ToolDispatcher {
     /// Case-insensitive `(line_number, context)` for each match, capped at 40.
     ///
@@ -1232,6 +1266,18 @@ impl AgentLoop {
             }
             None => tool_definitions(),
         };
+        // Names of the tools actually offered this turn, or `None` when the
+        // full set is offered. Used to refuse off-menu calls at dispatch.
+        let offered_tools: Option<std::collections::HashSet<String>> =
+            match required_tool.map(str::trim).filter(|t| !t.is_empty()) {
+                Some(_) if tools.len() < tool_definitions().len() => Some(
+                    tools
+                        .iter()
+                        .map(|t| t.function.name.clone())
+                        .collect(),
+                ),
+                _ => None,
+            };
 
         let mut messages = self.convert_history(&history);
 
@@ -1470,7 +1516,19 @@ impl AgentLoop {
                         name: tc.tool_name.clone(),
                     });
                 }
-                let result = if let Some(control) = control {
+                // The offered set is a contract, not a suggestion.
+                //
+                // Offering only `generate_docx` does not stop a model from
+                // emitting a call for `list_documents` - measured on 项目概况表编制,
+                // where it did exactly that and the dispatcher ran it, so the
+                // step "succeeded" having produced no document. Refusing the
+                // call here is what makes the restriction real; the model gets
+                // an error it can correct from in the next round.
+                let result = if let Some(refusal) =
+                    off_menu_refusal(offered_tools.as_ref(), tc, required_tool)
+                {
+                    refusal
+                } else if let Some(control) = control {
                     let dispatch_context = ToolDispatchContext {
                         run_id: control.context.run_id,
                         matter_id: control.context.matter_id.clone(),
@@ -1833,6 +1891,47 @@ fn extract_citations(text: &str) -> Vec<CitationRef> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            id: "call-1".to_string(),
+            tool_name: name.to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn off_menu_call_is_refused_when_a_restricted_set_was_offered() {
+        // The measured defect this guards: with only `generate_docx` offered,
+        // the model emitted `list_documents` and the dispatcher ran it, so the
+        // step reported success having produced no document. Offering a
+        // restricted set is not enforcement; the call has to be refused where
+        // it is executed.
+        let offered: std::collections::HashSet<String> =
+            ["generate_docx".to_string()].into_iter().collect();
+        let refusal = off_menu_refusal(Some(&offered), &call("list_documents"), Some("generate_docx"))
+            .expect("an off-menu call must be refused");
+        assert!(refusal.is_error);
+        assert_eq!(refusal.tool_call_id, "call-1");
+        let message = refusal.content["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("list_documents") && message.contains("generate_docx"),
+            "the refusal must name both the rejected tool and the one to call; got: {message}"
+        );
+    }
+
+    #[test]
+    fn offered_call_is_dispatched() {
+        let offered: std::collections::HashSet<String> =
+            ["generate_docx".to_string()].into_iter().collect();
+        assert!(off_menu_refusal(Some(&offered), &call("generate_docx"), Some("generate_docx")).is_none());
+    }
+
+    #[test]
+    fn unrestricted_turn_refuses_nothing() {
+        // Chat and AG-UI offer the full set; they must keep working unchanged.
+        assert!(off_menu_refusal(None, &call("list_documents"), None).is_none());
+    }
 
     struct ScopeTrackingStore {
         document_matter_id: MatterId,

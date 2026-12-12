@@ -65,6 +65,9 @@ When editing documents via edit_document:
 - You do NOT retain document content between conversation turns.
 - Always call read_document or list_documents at the start of a task to discover what is available.
 - Use fetch_documents for batch reads — do not call read_document repeatedly in a loop.
+- When a step restricts you to one tool, that restriction overrides the guidance
+  above. If a call is refused as "not available for this step", call the tool the
+  refusal names instead of stopping — do not report the refusal as a blocker.
 
 ## JURISDICTION AND LEGAL ACCURACY
 
