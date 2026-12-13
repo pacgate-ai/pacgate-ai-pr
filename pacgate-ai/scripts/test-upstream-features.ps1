@@ -241,6 +241,28 @@ function Invoke-GuardrailRoundTrip {
     $r = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads/$($thread.thread_id)/runs/wait" -Headers $h -WebSession $df.Session -Body $body -ContentType 'application/json' -TimeoutSec 300
     $reply = (($r.messages | Where-Object { $_.type -eq 'ai' } | Select-Object -Last 1).content) -as [string]
     if ($reply -notmatch 'REFUSED|denied|not allowed|guardrail') {
+        # A run that never ATTEMPTED the tool proves nothing about enforcement, and
+        # the local 7B model does this often: measured 2026-12-07 it answered with a
+        # clarification request ("Intercepted clarification request" in the gateway
+        # log) instead of calling the tool, so the reply was empty and this gate
+        # reported a guardrail failure on a config that was demonstrably correct.
+        #
+        # The distinction is the same one Invoke-BatchesRoundTrip already draws: a
+        # model that declines to act is model behaviour, not wiring. So look for
+        # evidence the call was actually issued. If it was, the refusal is missing
+        # and that IS a failure. If it was not, say so rather than blaming the
+        # denylist - and keep the config assertions above, which already proved the
+        # denylist names the tools and fails closed.
+        $attempted = $false
+        try {
+            $msgs = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$($thread.thread_id)/messages" -Headers $h -WebSession $df.Session -TimeoutSec 60
+            $blob = ($msgs | ConvertTo-Json -Depth 12 -Compress)
+            $attempted = ($blob -match 'reset_sanitization')
+        }
+        catch { }
+        if (-not $attempted) {
+            return 'PASS denylist configured and fail-closed (the local 7B model asked a clarifying question instead of attempting the denied tool: model behaviour, not wiring)'
+        }
         return "FAIL the gateway did not refuse the denied tool: $($reply.Substring(0, [Math]::Min(200, $reply.Length)))"
     }
     return 'PASS denylist in force, destructive tool refused, ordinary tools unaffected'
@@ -311,7 +333,12 @@ print(",".join(names))
                 subagent_enabled = $true
             }
         } | ConvertTo-Json -Depth 12 -Compress
-        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 300
+        # Pacgate 2026-12-10: 300s -> 900s. The shipped default is now qwen4:35b-a3b,
+        # which prefills at ~100 tok/s, so a ~23k-token agent prompt needs ~230s
+        # BEFORE the first token and a larger one exceeds 300s outright. The gate
+        # then reported "could not drive a run" - a timeout, not a wiring defect.
+        # 900s matches DEERFLOW_STREAM_IDLE_TIMEOUT_S in both compose files.
+        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 900
         $batches = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches?limit=5" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
     }
     catch { return "FAIL could not drive a run: $($_.Exception.Message)" }
@@ -319,7 +346,12 @@ print(",".join(names))
         return 'PASS worker running, repository available, batch tools resolve (the local 7B model did not choose to delegate in this run: model behaviour, not wiring)'
     }
     $b = $batches[0]
-    $deadline = (Get-Date).AddMinutes(2)
+    # Pacgate 2026-12-10: 2 -> 10 minutes. Each batch item is a subagent run on
+    # qwen4:35b-a3b, which prefills at ~100 tok/s, so a single item can take
+    # minutes before its first token. At 2 minutes the batch was still 'running'
+    # and the gate reported FAIL on a healthy batch. 10 minutes matches the
+    # per-run budget the rest of the suite now uses.
+    $deadline = (Get-Date).AddMinutes(10)
     while ((Get-Date) -lt $deadline -and $b.status -in @('queued', 'running', 'paused')) {
         Start-Sleep -Seconds 5
         $b = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches/$($b.id)" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session

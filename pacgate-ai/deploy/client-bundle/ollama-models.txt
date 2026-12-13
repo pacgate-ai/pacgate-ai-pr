@@ -104,6 +104,15 @@ deepseek-v4.1-flash:1017-cloud
 # it is deliberately NOT in this pre-pull list, because 24.8 GB cannot fit a 16 GB
 # AIPC card and a client that pulled it would stall rather than error.
 
+# --- deer-flow picker: qwen4 local master (2026-12-10) ---
+# Pacgate 2026-12-10: qwen4:35b-a3b is now models[0] in deer-flow-config.yaml, so
+# it MUST be pre-pulled or a fresh machine comes up with the default missing and
+# the agent 404s on its first run. 36 GB on disk, 27 GB resident, mixed RAM/dGPU
+# (17-21 of 42 layers overflow to CPU). Measured on this box: 24.28 tok/s warm,
+# 18.27 cold - ~4x slower than the 7.5B, accepted for the 1M context.
+# scripts/audit-model-tags.ps1 enforces this pairing.
+qwen4:35b-a3b
+
 # --- deer-flow picker: inkling-2-mini (2026-12-03) ---
 # NOT pre-pulled, DELIBERATELY. inkling-2-mini:26b-a5b is 26B total / 5.4B active,
 # 1M context, vision + tools + thinking, ~19-20 GB on disk - over the 16 GB AIPC

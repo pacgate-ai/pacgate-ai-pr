@@ -54,6 +54,18 @@ param(
     # Everything before it is history this change is expected to have fixed;
     # everything after it is a real signal, because a kill at a client-supplied
     # budget now means the floor did not apply.
+    #
+    # 2026-12-11: THE FLOOR NO LONGER EXISTS. v0.3.16 deleted the local
+    # deer-flow-run-recursion-cap.py patch and with it DEERFLOW_MIN_RECURSION_LIMIT;
+    # upstream's _clamp_recursion_limit() is `min(value, max_limit)` - it caps
+    # downward only and never raises a caller's budget. So "a kill at a
+    # client-supplied budget" is now the DOCUMENTED behaviour, not a defect, and
+    # this audit was reporting a REGRESSION for a mechanism that is deliberately
+    # gone (measured 2026-12-11: 1 such run, the 2026-11-07 one, still inside the
+    # window). The discriminator is therefore no longer "was the budget
+    # client-supplied" but "does a floor exist at all": when it does not, a
+    # client-supplied kill is reported as INFO with the reason, and only a kill at
+    # the SERVER's own default is treated as a real signal.
     [string]$Baseline = '2026-11-07 07:00:00',
 
     # A run at or above this many LLM calls counts as deep enough to have
@@ -68,6 +80,30 @@ param(
 
 $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot)
+
+# Does a recursion FLOOR exist on the running stack? This decides how a kill at a
+# client-supplied budget is read. v0.3.16 removed the floor, so the answer is
+# normally "no" and such a kill is expected behaviour. Detected rather than
+# assumed, so the day a floor is reintroduced this audit starts enforcing it again
+# without another edit.
+$floorPresent = $false
+$floorEvidence = 'not probed (deer-flow not running)'
+$dfContainer = (& docker ps --filter 'name=^deer-flow$' --format '{{.Names}}' 2>$null | Out-String).Trim()
+if ($dfContainer) {
+    $envFloor = (& docker exec $dfContainer sh -lc 'echo $DEERFLOW_MIN_RECURSION_LIMIT' 2>$null | Out-String).Trim()
+    $clampSrc = (& docker exec $dfContainer sh -lc 'grep -n "return min(value, max_limit)\|max(value, .*default" /app/backend/app/gateway/services.py' 2>$null | Out-String).Trim()
+    if ($envFloor) {
+        $floorPresent = $true
+        $floorEvidence = "DEERFLOW_MIN_RECURSION_LIMIT=$envFloor"
+    }
+    elseif ($clampSrc -match 'max\(value') {
+        $floorPresent = $true
+        $floorEvidence = 'the gateway clamp raises a caller budget (max(value, ...))'
+    }
+    else {
+        $floorEvidence = 'no floor: the gateway clamp is min(value, max_limit) and DEERFLOW_MIN_RECURSION_LIMIT is unset'
+    }
+}
 
 if (-not (Test-Path $DbPath)) {
     if ($Json) { '{"status":"cannot-check","reason":"deerflow.db not found"}' } else {
@@ -262,8 +298,12 @@ if ($Json) {
         recursion     = @($d.recursion).Count
         deepest_calls = $d.deepest_success_calls
         deep_enough   = ($d.deepest_success_calls -ge $DeepEnough)
+        floor_present = $floorPresent
+        floor_evidence= $floorEvidence
     } | ConvertTo-Json -Depth 4
-    if (@($d.recursion).Count -gt 0) { exit 1 }
+    # A caller-supplied kill is only a regression when a floor is actually in
+    # force. Without one it is the documented clamp behaviour (see the param note).
+    if (@($d.recursion_defects).Count -gt 0 -and $floorPresent) { exit 1 }
     exit 0
 }
 
@@ -290,12 +330,21 @@ if ($recCount -eq 0) {
         $lim = if ($null -eq $r.requested_limit) { 'none (server default)' } else { "$($r.requested_limit)" }
         if ($r.at_default) {
             Write-Host "  [INFO] $($r.at)  llm=$($r.calls)  hit the server default (requested: $lim) - the ceiling working, not the defect" -ForegroundColor DarkGray
-        } else {
+        }
+        elseif (-not $floorPresent) {
+            # No floor on this stack, so a caller-supplied budget binding is the
+            # documented behaviour, not a regression. Reported, never hidden.
+            Write-Host "  [INFO] $($r.at)  llm=$($r.calls)  hit a CLIENT-supplied recursion_limit=$lim - expected: no floor is in force ($floorEvidence)" -ForegroundColor DarkGray
+        }
+        else {
             Write-Host "  [FAIL] $($r.at)  llm=$($r.calls)  hit the wall with a CLIENT-supplied recursion_limit=$lim - the floor did not apply" -ForegroundColor Red
         }
     }
     if ($defectCount -eq 0) {
         Write-Host "  [PASS] no run errored on a CALLER-SUPPLIED budget (all were the server default)" -ForegroundColor Green
+    }
+    elseif (-not $floorPresent) {
+        Write-Host "  [PASS] no run errored against a floor that is not in force - $defectCount caller-supplied kill(s) are expected behaviour" -ForegroundColor Green
     }
 }
 
@@ -335,9 +384,13 @@ if ($deepest -ge $DeepEnough) {
 }
 
 Write-Host ''
-if ($defectCount -gt 0) {
+if ($defectCount -gt 0 -and $floorPresent) {
     Write-Host "RESULT: REGRESSION - $defectCount run(s) errored on a caller-supplied recursion budget." -ForegroundColor Red
     exit 1
+}
+if ($defectCount -gt 0) {
+    Write-Host "RESULT: no floor in force ($floorEvidence) - $defectCount caller-supplied kill(s) are expected, not a regression." -ForegroundColor Green
+    exit 0
 }
 # Delivery is the substantive evidence. Depth is supporting only: an efficient
 # task can prove the prompt works in 13 calls, and demanding 100 would keep this

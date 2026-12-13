@@ -28,7 +28,15 @@ param(
     # the gate reports CANNOT CHECK (exit 2) instead of failing - see below.
     [string]$Password = '',
     [string]$Model = 'gemma4-12b-local',
-    [int]$TimeoutSec = 420
+    # 420 was too tight once qwen4:35b-a3b became the resident default. Measured
+    # 2026-12-11 inside run-all-checks: the run took 434 s and the client aborted
+    # 14 s before it succeeded, so the gate reported "HTTP 200 but no assistant
+    # message" for a run that had in fact completed. The cause is the memory lane
+    # sharing the single resident model - it held qwen4 for 403 s (05:30:11 ->
+    # 05:36:54) while this run was in flight, so the chat turn queued behind it.
+    # In isolation the same run takes 186 s. 900 matches the other live gates
+    # (test-agent-mcp-e2e, test-document-generation-e2e, test-agent-file-capability).
+    [int]$TimeoutSec = 900
 )
 
 # deer-flow has a SEPARATE identity store from pacgate-api, so .env's

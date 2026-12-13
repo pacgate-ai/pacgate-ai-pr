@@ -104,7 +104,14 @@ function Get-PatchMounts {
 
 $candidates = @(Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -like 'compose*.yaml' -or $_.Name -like 'compose*.yml' } |
-    Where-Object { $_.FullName -notmatch '\\node_modules\\|\\target\\|\\\.git\\' })
+    Where-Object { $_.FullName -notmatch '\\node_modules\\|\\target\\|\\\.git\\' } |
+    # Runtime data is not source. Agents write whole repo checkouts into
+    # deploy/client-bundle/data as sandbox workspaces, so a stale copy of
+    # compose.bundle.yaml accumulates there and this scan then compares the live
+    # file against a months-old snapshot of itself. Measured 2026-12-02: A5
+    # reported two patch-mount drifts whose only difference was that the copy
+    # under data/ predated the 0.3.9 patch set.
+    Where-Object { $_.FullName -notmatch '\\deploy\\client-bundle\\data\\' })
 
 if ($candidates.Count -eq 0) {
     Write-Host 'RESULT: ERROR - no compose files found; check RepoRoot.' -ForegroundColor Red
