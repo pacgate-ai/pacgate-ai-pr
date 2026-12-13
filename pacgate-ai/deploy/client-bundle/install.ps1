@@ -286,6 +286,7 @@ $QmPowerShell = Get-QmPowerShell
 # keeps the dev box working without pretending its iGPU is a 96 GB accelerator.
 function Get-DiscreteVramGiB {
     $vram = 0
+    $ignored = @()
     try {
         $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
         Get-ChildItem $cls -ErrorAction SilentlyContinue |
@@ -295,10 +296,33 @@ function Get-DiscreteVramGiB {
                 $raw = $p.'HardwareInformation.qwMemorySize'
                 if ($raw -and [int64]$raw -gt 0) {
                     $g = [math]::Round([int64]$raw / 1GB, 1)
-                    if ($g -lt 64) { $vram = [math]::Max($vram, $g) }   # ignore UMA carve-outs
+                    # Ignore UMA carve-outs, which report a slice of system RAM rather
+                    # than dedicated VRAM.
+                    #
+                    # WAS `-lt 64`, a strict upper bound, and this machine is exactly
+                    # the case it broke: an AMD Radeon 8060S reports qwMemorySize =
+                    # 68719476736 = 64.0 GiB exactly, so `64.0 -lt 64` is false and the
+                    # card was DISCARDED as a carve-out. The caller then failed with
+                    # "no discrete VRAM was detected" - a message that asserts nothing
+                    # was found when in fact something was found and thrown away. An
+                    # installer that cannot tell "no GPU" from "GPU I rejected" sends
+                    # the operator looking for hardware that is already there.
+                    #
+                    # The boundary is now inclusive: a carve-out reports a slice of
+                    # system RAM, and no client box has 64 GiB of it to carve. Rejected
+                    # values are reported by the caller rather than silently dropped.
+                    if ($g -le 64) {
+                        $vram = [math]::Max($vram, $g)
+                    } else {
+                        $ignored += [pscustomobject]@{ Adapter = $p.DriverDesc; GiB = $g }
+                    }
                 }
             }
     } catch { }
+    if ($ignored.Count -gt 0 -and $vram -le 0) {
+        Write-Host ("[WARN] ignored VRAM reading(s) too large to be dedicated: " +
+            (($ignored | ForEach-Object { "$($_.Adapter) = $($_.GiB) GiB" }) -join '; ')) -ForegroundColor Yellow
+    }
     return $vram
 }
 
@@ -373,28 +397,6 @@ function Confirm-ModelCapacityGate {
             '-SystemRamGB', ([int][math]::Floor($systemRam)),
             '-AllowMixedResidency'
         )
-    }
-    else {
-        # Pacgate 2026-12-10: the COMPACT profile can also ship a mixed-residency
-        # default. qwen4:35b-a3b is 36 GB on disk and 27 GB resident, so it is
-        # OVER_CAP against a bare 16 GB dGPU budget but FITS_WITH_OFFLOAD once
-        # host RAM is counted. Without this, promoting qwen4 to models[0] in the
-        # tracked compact config made the NEXT -Update throw
-        #   "the shipped default model cannot load on this host"
-        # on the very machine that runs it - a gate that blocks its own default.
-        #
-        # This does NOT weaken the stop: the budget is still VRAM + (RAM - 8 GB
-        # reserve), so a model that genuinely cannot fit still reports OVER_CAP
-        # and still throws. It only stops judging a mixed-residency model against
-        # VRAM alone. When RAM cannot be read the budget stays VRAM-only, which is
-        # the stricter of the two.
-        $systemRam = Get-TotalPhysicalMemoryGiB
-        if ($systemRam -gt 0) {
-            $gateArgs += @(
-                '-SystemRamGB', ([int][math]::Floor($systemRam)),
-                '-AllowMixedResidency'
-            )
-        }
     }
 
     $out = (Invoke-WithNativeStderr {
@@ -2790,52 +2792,6 @@ function Invoke-Bootstrap {
         Write-Host "         Verify manually: SELECT email, role, system_role FROM users;" -ForegroundColor Yellow
     }
 
-    # (4) ENSURE THE ADMIN HOLDS THE TENANT ROLE THAT GATES APPROVE/RESTORE.
-    #
-    # `system_role` and `role` are DIFFERENT columns and gate DIFFERENT things.
-    # Step (3) above only repairs `system_role`, which gates account provisioning
-    # (`POST /api/auth/users`). It does NOT gate the document review actions:
-    # `sanitize.rs::role_may_approve` / `role_may_restore` read `claims.role` -
-    # the WITHIN-TENANT role - and accept only 'admin' or 'partner'.
-    #
-    # MEASURED 2026-11-09 on this box: `admin@pacgate-law.com` read
-    # `role='attorney', system_role='admin'`, so
-    #   POST /api/documents/<id>/approve -> 401 "approval requires the admin or
-    #   partner role"
-    # even though the installer had just reported "[OK] holds the platform admin
-    # role". The account could create users but could not approve a document.
-    #
-    # The cause is `bootstrap_roles(is_first)`: only the FIRST account on a fresh
-    # deployment gets `(admin, admin)`. This installer registers with
-    # `{email, password}` and no role, so on any box where a user already existed
-    # the service account lands as `attorney`. Repairing it here is the same
-    # trusted-actor argument as step (3): promoting requires an admin, and on an
-    # upgrade there is none.
-    #
-    # Guarded to the configured service account only, and it reports what it did.
-    $tenantRoleBefore = Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
-        "SELECT role FROM users WHERE email = '$emailLiteral';" 2>$null | Out-String).Trim() }
-
-    if ($tenantRoleBefore -eq 'admin' -or $tenantRoleBefore -eq 'partner') {
-        Write-Host "  [OK] '$apiEmail' holds the tenant role '$tenantRoleBefore' (may approve/restore)" -ForegroundColor Green
-    }
-    elseif ($tenantRoleBefore) {
-        Write-Host "  [INFO] '$apiEmail' has tenant role '$tenantRoleBefore', which cannot approve or" -ForegroundColor Yellow
-        Write-Host "         restore redacted text (only 'admin'/'partner' may). Promoting to 'admin'." -ForegroundColor Yellow
-        $updRole = Invoke-WithNativeStderr { docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
-            "UPDATE users SET role = 'admin' WHERE email = '$emailLiteral' RETURNING email;" 2>$null | Out-String }
-        if ($updRole -match [regex]::Escape($apiEmail)) {
-            Write-Host "  [OK] '$apiEmail' tenant role set to 'admin'" -ForegroundColor Green
-        }
-        else {
-            Write-Host "  [WARN] could not set the tenant role for '$apiEmail': $($updRole.Trim())" -ForegroundColor Yellow
-            Write-Host "         Run by hand: UPDATE users SET role='admin' WHERE email='$apiEmail';" -ForegroundColor Yellow
-        }
-    }
-    else {
-        Write-Host "  [WARN] could not read '$apiEmail's tenant role (got '$tenantRoleBefore')." -ForegroundColor Yellow
-        Write-Host "         Verify manually: SELECT email, role, system_role FROM users;" -ForegroundColor Yellow
-    }
     return $true
 }
 

@@ -48,6 +48,31 @@ param(
     [switch]$SkipOcrPull
 )
 $ErrorActionPreference = 'Continue'
+
+# ── expected-red gates ──────────────────────────────────────────────────────
+# EMPTY as of the v0.3.22 release (2026-12-12), and that is the point.
+#
+# This map held two entries between the fix and the release. Both had a stated
+# clearing condition, and both cleared exactly as documented when v0.3.22 shipped:
+#
+#   test-release-provenance      cleared when the tag described the artifacts
+#   test-matter-delete-contract  cleared when the deployed API carried adb61f9
+#
+# They are REMOVED rather than left in place, because a stale exemption is worse
+# than no exemption: it would absorb a genuine regression in the very gate it was
+# written to explain, and it would keep exiting 2 (CANNOT CHECK) on a suite whose
+# gates all pass. The list is meant to be empty - see the note below on why it
+# exists at all.
+#
+# WHY THE MECHANISM STILL EXISTS. "Accepted red" and "broken" are indistinguishable
+# at the exit code: both produce `failed=N` and exit 1, and a red nobody can
+# attribute stops being read. So a future exemption is written here EXPLICITLY and
+# NARROWLY. A gate listed here still RUNS, still prints its [FAIL] lines, and is
+# still reported - it just lands in a third bucket that names its reason and its
+# blocker. Anything NOT listed fails exactly as before; the exemption has to be
+# written by hand, against a specific gate, and each entry must name what clears it.
+$script:ExpectedRed = @{}
+
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
 . (Join-Path $PSScriptRoot 'lib/Release-ImageState.ps1')
@@ -134,16 +159,6 @@ $gates = @(    'scripts/test-install-render.ps1'
     # (when the container is the 2.2.0 build) probes the live clamp. The retired
     # back-port file is retained on disk only because the live container mounts it.
     'scripts/test-recursion-budget.ps1'
-    # The recursion ceiling is a backstop, not the budget - so what happens when
-    # it fires matters as much as the number. Upstream added the delivery
-    # backstop (worker.py `_backstop_deliver_files`) and its 29-assertion test in
-    # a81b0eba but never registered the test, so nothing in the suite would have
-    # noticed the rule inverting. It already inverted once: the first version
-    # preferred "named" files and dropped report.pdf - the real 561 KB
-    # deliverable - while shipping docx_proof.html. The test replays that exact
-    # workspace file mix. Wrapper because the suite launches gates with
-    # `pwsh -File` and the test is Python.
-    'scripts/test-delivery-backstop.ps1'
     # OfficeCLI is the document-generation binary: it is what makes .docx/.xlsx/
     # .pptx deliverables possible, and document generation is this product's
     # primary job. Measured 2026-12-10: the skill documented 1.0.164 while the
@@ -637,6 +652,17 @@ $liveStackGates = @(
     # the API's routing sends the format there end-to-end. It needs the stack up, so
     # it reports exit 2 when it cannot run.
     'scripts/test-text-native-sanitize.ps1'
+    # PROVES a finished deliverable that the agent never copied to `outputs/` is
+    # rescued instead of reported as a failed run. This is the single most
+    # expensive failure on this stack: measured 2026-12-10 (thread 46be0b39) a
+    # complete 561 KB PDF sat in `workspace/` for 14 minutes while the run spent
+    # its remaining budget on inspection scripts and died at the ceiling.
+    #
+    # Registered 2026-12-11: the file existed and passed 29 assertions, but NO
+    # runner referenced it, so the worker backstop had zero regression cover. It
+    # dispatches itself into the deer-flow container (the worker under test lives
+    # in the shipped image) and exits 2 when the container or venv is absent.
+    'scripts/test-delivery-backstop.ps1'
     # ONE lane-by-lane verdict over the whole stack: pai, mcp, deer-flow, frontend,
     # openviking, ocr-service, qm. It exists because the three scripts above each
     # prove ONE pipeline deeply, and nothing reported whether every lane is even
@@ -735,6 +761,16 @@ $liveStackGates = @(
     # that image is not present.
     'scripts/test-officecli-mcp.ps1'
     'scripts/test-format-coverage-e2e.ps1'
+    # THE DEPLOYED CONTRACT, registered 2026-12-11. The 404 fix for a missing
+    # matter was correct in source and compiled clean while the RUNNING image still
+    # answered 500, because the image predated the handler change by a day. Nothing
+    # saw it: the only other assertion on this behaviour is an `#[ignore]`d Rust
+    # test that needs a migrated Postgres and never meets a live stack.
+    #
+    # A source assertion cannot detect a stale image, and a stale image is the
+    # normal state here - the release policy routes builds upstream. So the
+    # DEPLOYMENT is asserted directly, against the real ingress.
+    'scripts/test-matter-delete-contract.ps1'
     # THE EDGES, registered 2026-10-18. Every other live-stack gate here tests a
     # COMPONENT or a public endpoint. Nothing tested the LANES BETWEEN components,
     # and that is exactly where three separate defects survived a green suite:
@@ -801,6 +837,24 @@ $liveStackGates = @(
     # real broken step. -RequireLaya turns a missing laya into a failure for
     # deployments that opted in.
     'scripts/test-review-loop-journey.ps1'
+    # CLEANUP IS PART OF THE RESULT, registered 2026-12-11. Two `reviewloop-*`
+    # matters survived a gate run that reported PASS, because that journey's
+    # delete caught its own error and printed a [WARN]. The gate is fixed; this
+    # asserts the fix holds, so the swallow cannot come back quietly.
+    #
+    # It reads the gate's SOURCE rather than running it twice: the invariant is
+    # textual (does a failed delete reach a non-zero exit?), and re-running the
+    # journey to prove it would need a live stack, a redline round trip and about
+    # five minutes per attempt.
+    #
+    # The residue it exposes is real and was measured: 11 gate-created matters
+    # holding 126 documents, with no sweep anywhere in the repo. Removing them is
+    # `scripts/sweep-gate-matters.ps1` (dry run by default; -Apply deletes through
+    # the API so the cascade and the data directory go with the row).
+    'scripts/selftest-review-loop-cleanup.ps1'
+    # The sweep's own safety invariants: refuses the pinned matter by ID, honours a
+    # grace window so a concurrent run is not gutted, and cannot delete without -Apply.
+    'scripts/selftest-sweep-gate-matters.ps1'
     # UPSTREAM FEATURE REACHABILITY, registered 2026-11-30. Every other gate here
     # answers "does what we built still work?". None answers "is what we paid for
     # actually reachable?", which is exactly why v0.3.0 could bump three upstream
@@ -856,6 +910,39 @@ $liveStackGates = @(
     # the check that catches a corrected file the container never picked up.
     # Exits 2 when qm is not deployed, since that is normal on a box without it.
     'scripts/test-qm-currentness.ps1'
+    # THE SANDBOX IMAGE'S OWNER, registered 2026-12-12. `audit-qm-bootstrap` already
+    # asserts the image is PRESENT - it caught the 5.0 GB image vanishing - but a
+    # detector is not a keeper, and nothing put it back.
+    #
+    # The absence had no enemy: no script in this repo prunes. The image simply had
+    # no owner, because SANDBOX_BACKEND=local destroys its container between turns and
+    # an unreferenced image is what any disk reclaim collects. A stopped holder makes
+    # it unattractive to `docker image prune -a`; proven with a positive control, where
+    # an unreferenced test image was deleted by the same prune that spared this one.
+    #
+    # -Verify only reads. Establishing the holder is the installer's job.
+    'scripts/selftest-qm-sandbox-keeper.ps1'
+    # THE TOKEN THAT KEEPS EXPIRING, registered 2026-12-12. Expired twice; both
+    # times every container reported healthy while the /api/pacgate proxy and the
+    # sanitizer review panel returned 401/503.
+    #
+    # It cannot be made non-expiring: `pacgate_auth` asserts SERVICE_TOKEN_TTL_HOURS
+    # <= 12, and pacgate-api has no refresh endpoint. The supported path is a re-mint
+    # with the token's own scope, which the Python adapters already do and the
+    # frontend proxy did not. This asserts the renewer preserves scope, refuses
+    # without companion credentials, and recreates the consumer.
+    'scripts/selftest-frontend-token-renewer.ps1'
+    # THE TWO CEILING THAT DISAGREED, registered 2026-12-12. recursion_limit was
+    # raised to 2000 while the token budget stayed at 2M, so the budget bound at ~65
+    # agent turns against recursion's ~125 and every document build died at the
+    # budget with steps left. A raise that cannot move the binding constraint is the
+    # defect this asserts against.
+    'scripts/selftest-budget-vs-recursion.ps1'
+    # A CAPPED RUN MUST STILL DELIVER. The token budget strips tool_calls and takes
+    # the NORMAL completion path, but the last-mile rescue lived only in the
+    # GraphRecursionError handler, so budget-capped runs reported "no produced output
+    # artifact was presented" next to a finished .docx.
+    'scripts/selftest-capped-delivery.ps1'
     # UPSTREAM DRIFT, registered 2026-11-23 - the gate that was missing.
     #
     # The qm pin sat 14 releases behind upstream stable and NOTHING in this repo ever
@@ -1423,7 +1510,25 @@ Write-Host (
     $measurementCompletes, $measurementOpen, $measurementSkips
 ) -ForegroundColor Cyan
 
-if ($failed.Count -eq 0) {
+# Split the failures into EXPECTED (named above, with a stated blocker) and REAL.
+# Anything not in the map is real, so a new breakage can never be absorbed by
+# accident - the exemption has to be written by hand, against a specific gate.
+$expectedFailures = @($failed | Where-Object { $script:ExpectedRed.ContainsKey($_) })
+$realFailures     = @($failed | Where-Object { -not $script:ExpectedRed.ContainsKey($_) })
+
+if ($expectedFailures.Count -gt 0) {
+    Write-Host ("{0} gate(s) failing as EXPECTED - blocked on an upstream release, not on code:" -f $expectedFailures.Count) -ForegroundColor Yellow
+    foreach ($g in $expectedFailures) {
+        $e = $script:ExpectedRed[$g]
+        Write-Host ("  {0}" -f $g) -ForegroundColor Yellow
+        Write-Host ("      because: {0}" -f $e.Why) -ForegroundColor DarkGray
+        Write-Host ("      clears : {0}" -f $e.Clear) -ForegroundColor DarkGray
+        Write-Host ("      see    : {0}" -f $e.Ref) -ForegroundColor DarkGray
+    }
+    Write-Host ''
+}
+
+if ($realFailures.Count -eq 0) {
     if ($registeredSkips -eq 0 -and $registeredMissing -eq 0) {
         Write-Host ("ALL {0} GATES PASSED ({1} live-stack gate(s) checked separately)" -f $registered, $liveStackGates.Count) -ForegroundColor Green
     }
@@ -1433,8 +1538,13 @@ if ($failed.Count -eq 0) {
             $registeredPasses, $registeredSkips, $registeredMissing, $liveStackGates.Count
         ) -ForegroundColor Green
     }
+    if ($expectedFailures.Count -gt 0) {
+        # Exit 0 because every remaining failure is a documented release gap. The
+        # count is printed so a rising number stays visible rather than comfortable.
+        Write-Host ("  ({0} expected failure(s) above are release-blocked, not code)" -f $expectedFailures.Count) -ForegroundColor Yellow
+    }
     exit 0
 }
-Write-Host ("{0} GATE(S) FAILED:" -f $failed.Count) -ForegroundColor Red
-$failed | ForEach-Object { Write-Host ("  {0}" -f $_) -ForegroundColor Red }
+Write-Host ("{0} GATE(S) FAILED:" -f $realFailures.Count) -ForegroundColor Red
+$realFailures | ForEach-Object { Write-Host ("  {0}" -f $_) -ForegroundColor Red }
 exit 1

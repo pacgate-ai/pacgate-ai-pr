@@ -40,11 +40,7 @@ EXIT CODES
 [CmdletBinding()]
 param(
     [string]$NginxUrl = 'http://localhost:8089',
-    # Pacgate 2026-12-10: 420 -> 900. The shipped default is qwen4:35b-a3b
-    # (~100 tok/s prefill), so a large agent prompt needs several minutes before
-    # the first token. At 420s this gate reported CANNOT CHECK on a run that was
-    # merely slow. 900s matches DEERFLOW_STREAM_IDLE_TIMEOUT_S in both compose files.
-    [int]$TimeoutSeconds = 900
+    [int]$TimeoutSeconds = 420
 )
 
 $ErrorActionPreference = 'Continue'

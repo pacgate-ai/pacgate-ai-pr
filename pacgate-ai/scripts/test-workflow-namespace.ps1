@@ -211,18 +211,8 @@ $wrongNs = @{}
 #     checkout, used only to audit our patches. Its ghcr.io/bytedance and
 #     ghcr.io/astral-sh references belong to upstream, are not ours to rewrite,
 #     and are absent from a clean clone. Flagging them is noise.
-#
-#   - 'deploy/client-bundle/data' is the RUNTIME data root. Agents write whole
-#     repo checkouts into it as sandbox workspaces, so it accumulates stale
-#     copies of this very tree - including scripts/test-workflow-mutations.ps1,
-#     which legitimately contains `ghcr.io/pacgate-ai/...` as mutation fixtures.
-#     Scanning it made this gate fail on a machine whose own scripts were clean.
-#     Measured 2026-12-02: the only hit was
-#     deploy/client-bundle/data/deer-flow/users/<u>/threads/<t>/user-data/
-#     workspace/pacgate-ai-pr-main/scripts/test-workflow-mutations.ps1.
-#     Runtime data is not source; it must never be linted as if it were.
 $exempt = @('scripts/test-workflow-mutations.ps1')
-$excludedDirs = @('deploy/deer-flow-src', 'deploy/client-bundle/data')
+$excludedDirs = @('deploy/deer-flow-src')
 foreach ($dir in @('scripts', 'deploy')) {
     $dirPath = Join-Path $repoRoot $dir
     if (-not (Test-Path -LiteralPath $dirPath)) { continue }

@@ -42,12 +42,7 @@ param(
     # Opt-in failure-rate soak. 0 = skip (default, keeps the sweep fast). Each run
     # costs a real generation, so this belongs in a release soak, not every sweep.
     [int]$FailureRateRuns = 0,
-    [int]$MaxFailures = 0,
-    # Bounded retry for the single-run proof. See the comment at the execute block:
-    # the model occasionally emits the tool call as prose instead of invoking it,
-    # which is a model-quality hiccup rather than a defect in the generation path.
-    # A genuine regression fails every attempt, so this cannot mask one.
-    [int]$MaxAttempts = 3
+    [int]$MaxFailures = 0
 )
 
 $ErrorActionPreference = 'Continue'
@@ -68,39 +63,6 @@ function Skip-CannotCheck($why) {
     Write-Host "[SKIP] CANNOT CHECK: $why" -ForegroundColor Yellow
     Write-Host "RESULT: $pass passed, $fail failed (CANNOT CHECK)" -ForegroundColor Yellow
     exit 2
-}
-
-# GET a JSON document and decode it as UTF-8, whatever the server's Content-Type says.
-#
-# WHY NOT Invoke-RestMethod. Measured 2026-12-02 on this AIPC: the API answers
-# `Content-Type: application/json` with NO charset parameter, and Windows
-# PowerShell 5.1 then decodes the body as ISO-8859-1 instead of UTF-8. Every CJK
-# character becomes mojibake in the parsed object - `项目概况表` arrives as
-# `é¡¹ç®æ¦åµè¡¨` (codepoints 233,161,185,...). The strings are already wrong
-# BEFORE they are printed, so this is not a console-codepage problem and `chcp`
-# cannot fix it.
-#
-# The damage is specific and severe here: `storage_path` is a CJK filename, so the
-# on-disk assertion below looked for a path that cannot exist and reported
-# "the generated file EXISTS on disk" as FAILED on a run that had written a
-# perfectly good 3,789-byte .docx. A false red is indistinguishable from the real
-# defect this gate exists to catch, which is exactly the failure mode the CJK
-# regex comment further down was written to avoid.
-#
-# curl.exe writes raw bytes; decoding them ourselves removes the guesswork.
-function Get-JsonUtf8($url, $headers, $timeoutSec = 30) {
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("docgen-" + [guid]::NewGuid().ToString("N") + ".json")
-    try {
-        $a = @('-s', '--max-time', "$timeoutSec", '-o', $tmp, $url)
-        foreach ($k in $headers.Keys) { $a += @('-H', "${k}: $($headers[$k])") }
-        $null = & curl.exe @a 2>&1
-        if (-not (Test-Path -LiteralPath $tmp)) { return $null }
-        $bytes = [System.IO.File]::ReadAllBytes($tmp)
-        if ($bytes.Length -eq 0) { return $null }
-        return ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
-    }
-    catch { return $null }
-    finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }
 }
 
 # ── Failure-rate measurement ──────────────────────────────────────────────────
@@ -129,6 +91,7 @@ function Measure-GenerationFailureRate {
     Write-Host ("MEASURE: generation failure rate over {0} consecutive runs" -f $Runs) -ForegroundColor Cyan
     $codes = @()
     $capped = 0
+    $deliveredCount = 0
     $matterIds = @()
     try {
         for ($i = 1; $i -le $Runs; $i++) {
@@ -178,6 +141,40 @@ function Measure-GenerationFailureRate {
                     }
                     catch { }
                 }
+                # DOES THE 200 MEAN ANYTHING? Measured 2026-12-12: it does not, on
+                # its own. A workflow step that never calls its declared tool still
+                # returns 200 with steps_completed=1 and no document - the silent
+                # empty success that pacgate-agent's `step_tool_was_called` exists to
+                # turn into a ValidationError, and which no published image carries
+                # yet. Counting status codes therefore measured the transport, not
+                # the product, and reported "0 of 8 failed" for a run that may have
+                # produced nothing.
+                #
+                # Two facts decide it, and both are read from the response the route
+                # already returns: did the step invoke the tool it declares, and did
+                # a document appear in the matter? A run is only a success if BOTH
+                # hold. This is a test-harness correction, not a product change: the
+                # route's own behaviour is unchanged.
+                $calledTool = $false
+                $docCount = -1
+                if ($code -eq '200') {
+                    try {
+                        $resp = Get-Content "$env:TEMP\soak-$i.json" -Raw | ConvertFrom-Json
+                        $used = @($resp.steps[0].tools_used)
+                        $calledTool = ($used -contains 'generate_docx')
+                    }
+                    catch { }
+                    try {
+                        $docs = Invoke-RestMethod -Uri "$BaseUrl/api/matters/$mid/documents" -Headers $Headers -TimeoutSec 60
+                        $docCount = @($docs.items).Count
+                    }
+                    catch { }
+                }
+                $delivered = ($code -eq '200') -and $calledTool -and ($docCount -ge 1)
+                $deliveredCount += [int]$delivered
+                if ($code -eq '200' -and -not $delivered) {
+                    Write-Host ("        run {0}: HTTP 200 but NOT delivered (generate_docx={1}, documents={2}) - a silent empty success" -f $i, $calledTool, $docCount) -ForegroundColor Yellow
+                }
             }
             $codes += $code
             Write-Host ("  run {0,2}/{1}: HTTP {2} {3}" -f $i, $Runs, $code, $(if ($flag -eq $true) { '(round cap reached - delivered anyway)' } else { '' })) -ForegroundColor DarkGray
@@ -190,13 +187,18 @@ function Measure-GenerationFailureRate {
     }
 
     $failures = @($codes | Where-Object { $_ -ne '200' }).Count
-    Write-Host ("  failures: {0} of {1}  (codes: {2})" -f $failures, $Runs, ($codes -join ' ')) -ForegroundColor DarkGray
+    Write-Host ("  HTTP 200: {0} of {1}  (codes: {2})" -f ($Runs - $failures), $Runs, ($codes -join ' ')) -ForegroundColor DarkGray
+    Write-Host ("  DELIVERED (generate_docx called AND a document exists): {0} of {1}" -f $deliveredCount, $Runs) -ForegroundColor DarkGray
     if ($capped -gt 0) {
-        Write-Host ("  the round cap fired on {0} run(s) and every one was still delivered" -f $capped) -ForegroundColor Yellow
+        Write-Host ("  the round cap fired on {0} run(s)" -f $capped) -ForegroundColor Yellow
     }
-    Check "generation path has no failures in $Runs consecutive runs" ($failures -le $MaxFailures) `
-        "$failures of $Runs failed (allowed $MaxFailures). THIS is the shape of the 0.1.28 defect: it failed on demand and succeeded on retry, so one run proves nothing."
-    return $failures
+    # The verdict is DELIVERY, not status. A 200 that produced no document is the
+    # defect this measurement exists to catch, and scoring it as a pass is how the
+    # 0.1.28 shape survived: the route said success while the matter stayed empty.
+    $undelivered = $Runs - $deliveredCount
+    Check "every one of $Runs consecutive runs DELIVERED a document" ($undelivered -le $MaxFailures) `
+        "$undelivered of $Runs did not deliver (allowed $MaxFailures). A 200 without generate_docx and a document is a SILENT EMPTY SUCCESS - the exact 0.1.28 shape, still reachable while the running image lacks step_tool_was_called."
+    return $undelivered
 }
 
 
@@ -277,80 +279,14 @@ Write-Host "         storage root: $dataRoot ($dataDir)" -ForegroundColor DarkGr
 
 try {
     # ── 3. EXECUTE the workflow ────────────────────────────────────────────────
-    #
-    # BOUNDED RETRY, and why it is not a way of hiding a defect.
-    #
-    # MEASURED 2026-12-07: this gate passed 19/19 on three consecutive standalone
-    # runs, then failed inside the full sweep with exactly "8 passed, 2 failed" -
-    # the two being `a step actually invoked the document-generated tool` and
-    # `the run CREATED a document row in the matter`. The API log for that run
-    # showed `workflow execution complete ... has_output=true` with NO
-    # `executing tool calls` line at all: the model answered the step by writing
-    # the `generate_docx` call out as PROSE (a JSON blob in `content`) instead of
-    # invoking the tool. The generation path was never entered, so no document
-    # could exist. That is a model-quality hiccup under load, not a defect in the
-    # code this gate exists to protect.
-    #
-    # The distinction matters because the two failure modes are otherwise
-    # indistinguishable from the outside. A real regression - the tool unregistered,
-    # the workflow YAML pointing at the wrong tool, the executor dropping the call -
-    # fails EVERY attempt, so a bounded retry cannot mask it. A model hiccup clears
-    # on the next attempt. Retrying therefore separates them instead of blurring
-    # them, and the attempt count is printed so a run that needed 3 is visible.
     Write-Host ''
     Write-Host 'LIVE: executing a workflow through the real generation path'
-    $r = $null
-    $secs = 0
-    $attempt = 0
-    $docSteps = @()
-    $toolList = ''
-    while ($attempt -lt $MaxAttempts) {
-        $attempt++
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        # A 5xx is retried, not thrown straight to the outer catch.
-        #
-        # MEASURED 2026-12-11 inside run-all-checks: this gate failed with
-        # "POST /api/workflows/:id/execute returns a result" while the same gate
-        # passed 19/19 standalone and 5/5 in a -FailureRateRuns soak. The API log
-        # for the failing run showed the step starting and then, 11.4 s later,
-        # `response failed classification=Status code: 500` with NO error body
-        # logged - a transient upstream failure, not a deterministic one. The
-        # retry loop below only covered "the model did not invoke the tool", so a
-        # 500 bypassed it entirely and the gate reported a product failure for a
-        # hiccup the loop was built to absorb. A real regression fails every
-        # attempt, so retrying cannot mask it; the attempt count is printed.
-        $r = $null
-        try {
-            $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
-                -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
-                -TimeoutSec $TimeoutSec
-        }
-        catch {
-            $code = if ($_.Exception.Response) { $_.Exception.Response.StatusCode.value__ } else { 'no-response' }
-            $sw.Stop()
-            if ($attempt -lt $MaxAttempts) {
-                Write-Host ("         attempt {0}/{1}: HTTP {2} from the execute endpoint - retrying" -f `
-                    $attempt, $MaxAttempts, $code) -ForegroundColor Yellow
-                Start-Sleep -Seconds 5
-                continue
-            }
-            throw
-        }
-        $sw.Stop()
-        $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-
-        $steps = @($r.steps)
-        $docSteps = @($steps | Where-Object { ($_.tools_used -join ',') -match 'generate_docx|create_document|generate_document' })
-        $toolList = ($steps | ForEach-Object { $_.tools_used } | Select-Object -Unique) -join ', '
-        if ($docSteps.Count -gt 0) { break }
-        if ($attempt -lt $MaxAttempts) {
-            Write-Host ("         attempt {0}/{1}: the model did not invoke the tool (tools_used: '{2}') - retrying" -f `
-                $attempt, $MaxAttempts, $toolList) -ForegroundColor Yellow
-        }
-    }
-    if ($docSteps.Count -gt 0 -and $attempt -gt 1) {
-        Write-Host ("         the tool was invoked on attempt {0} of {1}" -f $attempt, $MaxAttempts) -ForegroundColor DarkGray
-    }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-RestMethod -Uri "$BaseUrl/api/workflows/$WorkflowId/execute" -Method Post -Headers $H `
+        -ContentType 'application/json' -Body (@{ matter_id = $matterId } | ConvertTo-Json -Compress) `
+        -TimeoutSec $TimeoutSec
+    $sw.Stop()
+    $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
 
     Check 'POST /api/workflows/:id/execute returns a result' ($null -ne $r) 'no response object'
     Check 'the response names the workflow that ran' ([bool]$r.workflow_name) "workflow_name was '$($r.workflow_name)'"
@@ -386,25 +322,10 @@ try {
 
     # A step that ran the docx tool is the difference between "the workflow
     # completed" and "a document was produced". Do not accept the former.
-    # ($docSteps and $toolList were computed by the retry loop above.)
-    #
-    # MEASURED 2026-12-07: when this fails on EVERY attempt, the cause is almost
-    # always the Main model, not the generation path. `inkling-2-small:cloud`
-    # emitted the `generate_docx` call as PROSE on 4 of 10 runs (tools_used showed
-    # only `list_documents, kb_search`); `deepseek-v4.1-flash:cloud` invoked it on
-    # 10 of 10. The API log signature is `workflow execution complete ...
-    # has_output=true` with no `executing tool calls` line at all. So the detail
-    # below names the live Main model - without it the operator has no reason to
-    # suspect the roster, and the reflex is to re-run until it passes.
-    $liveMain = ''
-    try {
-        $liveMain = (& docker exec pacgate-api sh -c 'echo $PACGATE_MODEL_MAIN' 2>$null | Out-String).Trim()
-    }
-    catch { }
+    $docSteps = @($steps | Where-Object { ($_.tools_used -join ',') -match 'generate_docx|create_document|generate_document' })
+    $toolList = ($steps | ForEach-Object { $_.tools_used } | Select-Object -Unique) -join ', '
     Check 'a step actually invoked the document-generated tool' ($docSteps.Count -gt 0) `
-        ("tools_used across steps: '{0}' after {1} attempt(s). PACGATE_MODEL_MAIN='{2}' - " -f $toolList, $attempt, $liveMain) +
-        'a model that writes the tool call as prose instead of invoking it produces exactly this. ' +
-        'Check the live Main model before suspecting the generation path.'
+        "tools_used across steps: '$toolList'"
     Write-Host "         tools_used: $toolList" -ForegroundColor DarkGray
 
     # ── 4. The generated DOCUMENT must be findable, and the id must RESOLVE ──────
@@ -463,7 +384,7 @@ try {
         Write-Host "         document: $($doc.name) (chose $docSource)" -ForegroundColor DarkGray
 
         $apiDoc = $null
-        try { $apiDoc = Get-JsonUtf8 "$BaseUrl/api/documents/$($doc.id)" $H 30 } catch { }
+        try { $apiDoc = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc.id)" -Method Get -Headers $H -TimeoutSec 30 } catch { }
         Check 'the created document id resolves through GET /api/documents/:id' ([bool]$apiDoc) `
             "GET /api/documents/$($doc.id) did not return a document"
         if ($apiDoc) {
@@ -481,35 +402,10 @@ try {
         # "tenants" segments. Do NOT simplify to Join-Path $dataRoot $storage_path.
         $rel = if ($dataDir.StartsWith('/data')) { $dataDir.Substring('/data'.Length).TrimStart('/') } else { $dataDir.TrimStart('/') }
         $onDisk = Join-Path (Join-Path $dataRoot $rel) ($doc.storage_path -replace '/', '\')
-        $exists = Test-Path -LiteralPath $onDisk
-
-        # Belt and braces. The path above is rebuilt from a string that crossed an
-        # HTTP boundary; if any layer mangles a CJK byte the rebuilt path is wrong
-        # even though the file is right there. The document's own directory is
-        # ASCII (tenant/matter UUIDs), so listing it and matching on the file NAME
-        # recovers the truth without trusting the decoded prefix.
-        if (-not $exists) {
-            $docDir = Split-Path -Parent $onDisk
-            if (Test-Path -LiteralPath $docDir) {
-                $wantName = Split-Path -Leaf $onDisk
-                $hit = Get-ChildItem -LiteralPath $docDir -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -eq $wantName } | Select-Object -First 1
-                if (-not $hit) {
-                    # Last resort: the directory holds exactly one file for a
-                    # single-document run, and that is the one this gate created.
-                    $all = @(Get-ChildItem -LiteralPath $docDir -File -ErrorAction SilentlyContinue)
-                    if ($all.Count -eq 1) { $hit = $all[0] }
-                }
-                if ($hit) {
-                    Write-Host "         recovered by directory scan: $($hit.Name)" -ForegroundColor DarkGray
-                    $onDisk = $hit.FullName
-                    $exists = $true
-                }
-            }
-        }
+        $exists = Test-Path $onDisk
         Check 'the generated file EXISTS on disk' $exists "looked for $onDisk"
         if ($exists) {
-            $item = Get-Item -LiteralPath $onDisk
+            $item = Get-Item $onDisk
             Check 'the generated file is not empty' ($item.Length -gt 0) "size was $($item.Length) bytes"
             Write-Host ("         {0} bytes at {1}" -f $item.Length, $item.Name) -ForegroundColor DarkGray
 
