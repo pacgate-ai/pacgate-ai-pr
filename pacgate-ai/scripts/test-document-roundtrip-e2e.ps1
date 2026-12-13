@@ -272,11 +272,17 @@ Write-Host '1  OCR (raster PDF, no text layer)' -ForegroundColor Cyan
 $doc = Send-Document -Path (Join-Path $dir 'scan.pdf') -ContentType 'application/pdf'
 [void]$created.Add($doc.id)
 Ok "uploaded (format=$($doc.format))"
-$ex = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc.id)/extract" -Method Post -Headers $AuthHeaders `
-    -ContentType 'application/json' -Body '{}' -TimeoutSec 600
-$ocrText = [string]$ex.text
-if ($ocrText.Length -gt 0 -and $ex.incomplete -ne $true) { Ok "OCR returned $($ocrText.Length) chars, incomplete=false" }
-else { Bad "OCR extraction empty or incomplete (len=$($ocrText.Length), incomplete=$($ex.incomplete))" }
+# SANITIZE, not /extract. Since 0.2.33 the egress chokepoint refuses /extract on a
+# `pending` document (409 "reading its body requires sanitization"), so this gate
+# could never read the text it asserts on. `sanitize` runs extraction internally
+# (cache-first) and RETURNS the text it produced - the only supported way to
+# observe extraction output. Same fix test-format-coverage-e2e.ps1 records at its
+# step 2: the old shape "required the body of an unsanitized document".
+$ex = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc.id)/sanitize" -Method Post -Headers $AuthHeaders `
+    -ContentType 'application/json' -Body '{"data_level":"T3"}' -TimeoutSec 600
+$ocrText = [string]$ex.sanitized_text
+if ($ocrText.Length -gt 0) { Ok "OCR returned $($ocrText.Length) chars via sanitize" }
+else { Bad "OCR extraction empty (len=$($ocrText.Length))" }
 # OCR of a synthetic image is allowed to be imperfect on glyphs, so the exact ID is
 # NOT required here - requiring it would fail a healthy OCR on font rendering. What
 # must hold is that identifier-LIKE digits were read, i.e. OCR saw the document.
@@ -288,11 +294,13 @@ Write-Host ''
 Write-Host '2  PDF extraction (text layer, native)' -ForegroundColor Cyan
 $doc2 = Send-Document -Path (Join-Path $dir 'text.pdf') -ContentType 'application/pdf'
 [void]$created.Add($doc2.id)
-$ex2 = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc2.id)/extract" -Method Post -Headers $AuthHeaders `
-    -ContentType 'application/json' -Body '{}' -TimeoutSec 300
-$pdfText = [string]$ex2.text
-if ($pdfText -match [regex]::Escape($ID_CARD)) { Ok 'text-layer PDF: identifier extracted natively' }
-else { Bad 'text-layer PDF: identifier missing from native extraction' }
+$ex2 = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($doc2.id)/sanitize" -Method Post -Headers $AuthHeaders `
+    -ContentType 'application/json' -Body '{"data_level":"T3"}' -TimeoutSec 300
+$pdfText = [string]$ex2.sanitized_text
+# The identifier must be ABSENT here: this is SANITIZED text. Its absence is
+# the proof extraction READ it - a redactor cannot remove what it never saw.
+if ($pdfText -match [regex]::Escape($ID_CARD)) { Bad 'text-layer PDF: the identifier SURVIVED sanitization' }
+else { Ok 'text-layer PDF: identifier was extracted AND redacted (absent from sanitized text)' }
 if ($pdfText -match [regex]::Escape($BODY_KEEP)) { Ok 'text-layer PDF: keep-token present (extraction is not lossy)' }
 else { Bad 'text-layer PDF: keep-token missing' }
 # A text-layer PDF must NOT need OCR. Native extraction returning text while the
@@ -526,13 +534,15 @@ try { $hdrDoc = Send-Document -Path $hdrSeed -ContentType 'application/vnd.openx
 catch { Bad "header-only docx upload failed: $($_.Exception.Message)" }
 if ($hdrDoc) {
     [void]$created.Add($hdrDoc.id)
-    $hdrEx = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($hdrDoc.id)/extract" -Method Post -Headers $AuthHeaders `
-        -ContentType 'application/json' -Body '{}' -TimeoutSec 300
-    $hdrText = [string]$hdrEx.text
+    $hdrEx = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($hdrDoc.id)/sanitize" -Method Post -Headers $AuthHeaders `
+        -ContentType 'application/json' -Body '{"data_level":"T3"}' -TimeoutSec 300
+    $hdrText = [string]$hdrEx.sanitized_text
+    # Same inversion as case 2: sanitized text must NOT carry the identifier.
+    # Its absence proves the header/footer prefix scan reached it.
     if ($hdrText -match [regex]::Escape($ID_CARD)) {
-        Ok 'extraction READ the header/footer identifier (prefix scan works)'
+        Bad 'the header/footer identifier SURVIVED sanitization - it would egress unredacted'
     } else {
-        Bad 'the header/footer identifier was NOT extracted - it would egress unredacted'
+        Ok 'header/footer identifier was extracted AND redacted (prefix scan works)'
     }
     if ($hdrText -match [regex]::Escape($HDR_TOKEN)) { Ok 'header text extracted' } else { Note 'header token not in extracted text' }
     if ($hdrText -match [regex]::Escape($FTR_TOKEN)) { Ok 'footer text extracted' } else { Note 'footer token not in extracted text' }

@@ -760,6 +760,18 @@ $liveStackGates = @(
     # Container-only: officecli exists only in deer-flow-pacgate, so it exits 2 when
     # that image is not present.
     'scripts/test-officecli-mcp.ps1'
+    # THE ROUND TRIP, registered 2026-12-13. test-format-coverage stops at
+    # sanitize; this one RE-RENDERS the sanitized text to a fresh .docx and .pdf
+    # and re-extracts them, which is the only proof that a redacted document is
+    # still a usable document.
+    #
+    # It was written 2026-11-06 and NEVER registered, so it rotted silently: the
+    # 0.2.33 egress chokepoint made /extract answer 409 on a pending document,
+    # and the gate had been reading /extract since before that landed. Measured
+    # 2026-12-13: it failed at case 1 with the 409 and had been dead for weeks.
+    # Fixed to read sanitized_text from /sanitize (the supported way to observe
+    # extraction output) and registered here so it cannot rot unnoticed again.
+    'scripts/test-document-roundtrip-e2e.ps1'
     'scripts/test-format-coverage-e2e.ps1'
     # THE DEPLOYED CONTRACT, registered 2026-12-11. The 404 fix for a missing
     # matter was correct in source and compiled clean while the RUNNING image still
