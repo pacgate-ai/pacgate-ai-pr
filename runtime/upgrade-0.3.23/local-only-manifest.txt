@@ -66,10 +66,10 @@ deploy/SMOKE-FULL-STACK-2026-10-15-0.1.31.md
 deploy/client-bundle/compose.ocr-override.yaml
 deploy/client-bundle/ensure-context-capped-model.ps1
 deploy/client-bundle/playbooks/nda-playbook.md
-"docs/assets/q&a/Pacgate_AI_Phase1_\351\216\266\342\202\254\351\217\210\356\210\233\346\237\237\346\266\224\357\271\202\346\275\260\345\251\242\345\213\254\347\253\273\351\227\202\356\207\200\356\225\275\345\250\223\345\221\255\345\264\237.docx"
-"docs/progress-reportcard/\346\244\244\345\234\255\346\264\260\351\217\203\345\240\225\346\243\277\347\273\276\345\244\270\347\254\214\351\215\217\346\212\275\346\225\255\351\221\272\345\202\234\345\201\243.pdf"
-"scope-assets/original-concept/Pacgate AI Law Firm \347\273\257\350\215\244\347\262\272\347\222\201\346\215\220\356\205\270\351\216\266\343\203\245\346\206\241.docx"
-"scope-assets/original-concept/\345\250\211\346\233\236\347\267\245AI\347\273\257\350\215\244\347\262\272\346\265\234\321\203\346\220\247\347\222\201\346\215\220\356\205\270\345\246\227\345\227\230\347\201\246.pdf"
+docs/assets/q&a/Pacgate_AI_Phase1_鎶€鏈柟涔﹂潰婢勬竻闂娓呭崟.docx
+docs/progress-reportcard/椤圭洰鏃堕棿绾夸笌鍏抽敭鑺傜偣.pdf
+scope-assets/original-concept/Pacgate AI Law Firm 绯荤粺璁捐鎶ュ憡.docx
+scope-assets/original-concept/娉曞緥AI绯荤粺浜у搧璁捐妗嗘灦.pdf
 scripts/eval/answer_substance.py
 scripts/eval/baseline-prompt-contract.json
 scripts/eval/build_fixtures.py
