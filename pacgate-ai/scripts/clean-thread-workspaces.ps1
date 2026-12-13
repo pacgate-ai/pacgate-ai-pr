@@ -173,8 +173,15 @@ $H = @{ 'X-CSRF-Token' = $csrf }
 # ── truth for what the user can SEE, and a thread that is invisible but holds
 # ── 500 MB on disk is exactly what this tool is for.
 try {
+    # limit=1000, NOT the default. The endpoint is `limit: int = Field(default=100,
+    # ge=1, le=1000)` (deer-flow threads.py:516), so a bare `{}` returns the newest
+    # 100 threads and silently hides the rest. Measured 2026-12-13: this box had
+    # 250 threads_meta rows, the tool reported "100 thread(s) known to the API",
+    # and the WORST offender - a 7,356-checkpoint runaway from 2026-11-17 - was
+    # outside the page. A retention tool that cannot see the largest thread is
+    # not a retention tool. 1000 is the endpoint maximum.
     $threads = (Invoke-WebRequest -Uri "$BaseUrl/api/threads/search" -Method Post `
-            -Headers $H -Body '{}' -ContentType 'application/json' `
+            -Headers $H -Body '{"limit":1000}' -ContentType 'application/json' `
             -WebSession $session -UseBasicParsing -TimeoutSec 60).Content | ConvertFrom-Json
 }
 catch {
