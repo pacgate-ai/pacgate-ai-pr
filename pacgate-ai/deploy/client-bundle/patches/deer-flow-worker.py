@@ -2310,6 +2310,59 @@ async def run_agent(
                 )
                 record.goal_verdict = final_goal_verdict
             stop_status_kwargs = {"stop_reason": _RECURSION_CAPPED_STOP_REASON, "goal_verdict": record.goal_verdict}
+
+            # KEEP WHAT THE RUN ACTUALLY PRODUCED.
+            #
+            # Every other terminal path persists the journal's completion data first
+            # (`journal.get_completion_data()` -> `update_finalizing_progress`), which
+            # is what fills `last_ai_message`. This handler did not, so a run that
+            # spent its ENTIRE step budget was recorded with `error` set and
+            # `last_ai_message` EMPTY.
+            #
+            # Measured 2026-12-13 on thread 3f239fab: run d4473a22 made 111 LLM calls
+            # and consumed 3,315,382 tokens, then capped - and `last_ai_message` was
+            # '' (0 bytes). The user watched a page for ~22 minutes and was shown
+            # nothing, which is the "stalled page with no output" report. The
+            # intermediate reasoning is not a deliverable, but it is the only thing
+            # those tokens bought, and discarding it makes a capped run
+            # indistinguishable from one that never started.
+            #
+            # Persisted BEFORE the terminal status so the row's last durable state
+            # carries it, and wrapped so a bookkeeping failure cannot mask the real
+            # stop reason.
+            if journal is not None and not record.ownership_lost:
+                try:
+                    completion_data = journal.get_completion_data()
+                    # A capped run is usually stopped DEEP INSIDE a tool loop, so it
+                    # never emitted a closing answer - `_message_summary_text` only
+                    # records AI text, and every one of the 113 calls in the measured
+                    # run 3ca40333 produced tool calls, not prose. `last_ai_message`
+                    # was therefore legitimately None and the page rendered blank
+                    # even after the snapshot was persisted.
+                    #
+                    # So fall back to the explanation itself. "The run stopped at its
+                    # step limit ... Send a message to continue." is not a model
+                    # answer, but it is TRUE, it is the only thing the run can
+                    # honestly say, and a user looking at a stalled page needs it far
+                    # more than they need an empty field. The error string remains on
+                    # the row regardless; this makes the same fact visible where the
+                    # UI actually reads.
+                    if not completion_data.get("last_ai_message"):
+                        completion_data["last_ai_message"] = error_msg
+                    await run_manager.update_finalizing_progress(run_id, **completion_data)
+                    logger.warning(
+                        "Run %s capped; kept partial output (messages=%s, tokens=%s, ai_text=%s)",
+                        run_id,
+                        completion_data.get("message_count"),
+                        completion_data.get("total_tokens"),
+                        len(completion_data.get("last_ai_message") or ""),
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to persist partial output for capped run %s (non-fatal)",
+                        run_id,
+                        exc_info=True,
+                    )
         else:
             logger.exception("Run %s failed: %s", run_id, error_msg)
         await _ensure_stream_producer_lease()
