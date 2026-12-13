@@ -171,6 +171,18 @@ services:
       PACGATE_RUN_PLANE_MODE: ${PACGATE_RUN_PLANE_MODE:-shadow}
       PACGATE_RUN_PLANE_CANCEL_POLL_MS: ${PACGATE_RUN_PLANE_CANCEL_POLL_MS:-1000}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
+      # Pacgate 2026-12-10: the stream idle watchdog defaults to 420s, which is
+      # SHORTER than a qwen4 prefill at deer-flow's real prompt size. Measured on
+      # this box: qwen4:35b-a3b prefills at 99.96 tok/s (5,422 tokens in 54.2s),
+      # so a ~37k-token agent prompt needs ~370s and a 65k one needs ~650s. The
+      # watchdog measures time between astream chunks, and prefill emits none, so
+      # every large run aborted with "no astream output for 420s" before the model
+      # produced its first token - observed live on run adf87f6b.
+      #
+      # 900s covers a 65k prefill (~650s) with headroom. It is NOT a hang
+      # detector relaxation: a genuinely stuck run still aborts, just later, and
+      # the value is per-machine so a faster host can lower it.
+      DEERFLOW_STREAM_IDLE_TIMEOUT_S: ${DEERFLOW_STREAM_IDLE_TIMEOUT_S:-900}
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
       # Pacgate 2026-12-10: officecli ships pinned (see the Dockerfile ARG) and
       # MUST NOT rewrite itself from github.com at runtime. Measured: without
@@ -381,6 +393,18 @@ services:
       # natively. Bind-mounted so the image needs no rebuild to ship it.
       - ./patches/pacgate-adapter-run-plane.py:/app/adapters/pacgate_deerflow_adapter/run_plane.py:ro
       - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
+      # Extension package, on PYTHONPATH next to the adapters. Registered from
+      # the `plugins:` list in deer-flow-config.yaml; see
+      # deploy/client-bundle/extensions/pacgate_health/ for what it does (nothing
+      # but prove the extension platform loads and installs).
+      #
+      # A5 PARITY (fixed 2026-12-07): this mount existed in compose.prod.yaml but
+      # was MISSING here, so the bundle lane - the one this machine actually runs -
+      # had no pacgate_health module at all and `test-upstream-features.ps1`
+      # failed with `ModuleNotFoundError: No module named 'pacgate_health'`.
+      # Mounted rather than baked so the extension can be updated without an
+      # image rebuild, and read-only so the container cannot rewrite its own code.
+      - ./extensions/pacgate_health:/app/adapters/pacgate_health:ro
       # Persist deer-flow's own SQLite state (threads/runs/admin account) across
       # container recreation. Without this, every `docker compose up -d` resets
       # the deer-flow admin account and chat history (first-boot each time).
@@ -601,8 +625,24 @@ services:
     # a cold extractor, which is why the extraction budget must cover minutes).
     # Configured via ov.conf.template -> OPENVIKING_CONF_CONTENT -> this service.
       - ./openviking:/app/.openviking
+      # Pacgate 2026-12-03: the memory-extraction prompt fork. This mount was
+      # declared on deer-flow but NOT on openviking, so the extractor ran with its
+      # built-in prompts and every extraction died with
+      # "memory operations parse failed; retrying error_code=parse_error" - the
+      # model was asked for a schema it had never been shown. The loader reads
+      # all four templates from prompts_dir, so this is a directory mount.
+      - ./memory-prompts:/app/prompts/memory:ro
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
+      # Pacgate 2026-12-03: ov.conf carries "${POSTGRES_PASSWORD}" in
+      # server.account_store.params, and the server expands it with
+      # os.path.expandvars at read time. Without this line the placeholder
+      # expands to EMPTY, the account store cannot authenticate, and the
+      # lifespan startup dies with
+      #   psycopg.OperationalError: password authentication failed for user "pacgate"
+      # which the entrypoint reports only as "asgi runtime failed" - the
+      # container then crash-loops and /health never answers.
+      POSTGRES_PASSWORD: ${PACGATE_DB_PASSWORD}
     restart: unless-stopped
 
   nginx:

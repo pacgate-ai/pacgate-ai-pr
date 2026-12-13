@@ -229,6 +229,18 @@ services:
       PACGATE_RUN_PLANE_MODE: ${PACGATE_RUN_PLANE_MODE:-shadow}
       PACGATE_RUN_PLANE_CANCEL_POLL_MS: ${PACGATE_RUN_PLANE_CANCEL_POLL_MS:-1000}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
+      # Pacgate 2026-12-10: the stream idle watchdog defaults to 420s, which is
+      # SHORTER than a qwen4 prefill at deer-flow's real prompt size. Measured on
+      # this box: qwen4:35b-a3b prefills at 99.96 tok/s (5,422 tokens in 54.2s),
+      # so a ~37k-token agent prompt needs ~370s and a 65k one needs ~650s. The
+      # watchdog measures time between astream chunks, and prefill emits none, so
+      # every large run aborted with "no astream output for 420s" before the model
+      # produced its first token - observed live on run adf87f6b.
+      #
+      # 900s covers a 65k prefill (~650s) with headroom. It is NOT a hang
+      # detector relaxation: a genuinely stuck run still aborts, just later, and
+      # the value is per-machine so a faster host can lower it.
+      DEERFLOW_STREAM_IDLE_TIMEOUT_S: ${DEERFLOW_STREAM_IDLE_TIMEOUT_S:-900}
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
       # Pacgate 2026-12-10: officecli ships pinned (see the Dockerfile ARG) and
       # MUST NOT rewrite itself from github.com at runtime. Measured: without
@@ -761,6 +773,13 @@ services:
     # a cold extractor, which is why the extraction budget must cover minutes).
     # Configured via ov.conf.template -> OPENVIKING_CONF_CONTENT -> this service.
       - ./openviking:/app/.openviking
+      # Pacgate 2026-12-03: the memory-extraction prompt fork. Declared on
+      # deer-flow but NOT on openviking, so the extractor ran with its built-in
+      # prompts and every extraction died with
+      # "memory operations parse failed; retrying error_code=parse_error" - the
+      # model was asked for a schema it had never been shown. A5 asserts this
+      # mount exists in BOTH compose files.
+      - ./memory-prompts:/app/prompts/memory:ro
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
       # The Postgres account store (server.account_store in ov.conf) reads this
