@@ -1,0 +1,10 @@
+{
+  "sha256:7f63cd8ba8d039cec5fe110fe8614b7ab340d419a2ed64f7aaccac85a3e355ac": "pacgate-api",
+  "sha256:27bccf4d13396077f86fcbbe01cffe1089a083177ebc9e4c5be2a5e21eeb297a": "deer-flow-pacgate",
+  "sha256:cb200ea96f10e2c36fad14478bd30e55649e10c82b3bbc088780d71a12977e22": "deer-flow-frontend-pacgate",
+  "sha256:dca620b0cfa1a4d31ad595ef9a517b017691c179ca94ad4fda5e6da4728c94a4": "pacgate-mcp",
+  "sha256:17440068f3d4489ea40c3890b305a8ae05573d4be7268729abbbbc2143e12477": "ocr-service",
+  "sha256:9fdc7d5223859eaa038ea0b8dfb8f77d0418aa65fb40f1254441bb388d26e6f7": "openviking-postgres",
+  "sha256:df63f1f30f63f3c0429842fcaabe25bc67eec23c6c1e08fefaff44ed8f6e8470": "laya-serve",
+  "sha256:8f5d4be072e433bcec5e177388ad20953d70451d0a9a1ce683ed155df52cc5cd": "qm-pacgate-sandbox-local"
+}
