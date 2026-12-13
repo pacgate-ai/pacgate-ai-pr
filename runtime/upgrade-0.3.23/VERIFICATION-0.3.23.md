@@ -49,6 +49,63 @@ Run 1: `registered=114 passed=108 skipped=5 missing=0 failed=1`
 Run 2: `registered=114 passed=109 skipped=5 missing=0 failed=0` — exit 0.
 `NO GATE FAILURES: 109 passed, 5 skipped, 0 missing (38 live-stack gates registered)`
 
+## Runs 3-5: three real defects found after the clean baseline
+
+Run 2 was clean, so runs 3-5 were spent on what it did not cover. Each of the
+three findings below was a gate that could not fail for the right reason.
+
+| Run | Result | What it exposed |
+|---|---|---|
+| 3 | 103 passed, 7 skipped, 5 failed | overlapped a repair restart; `test-deer-flow-checkpoints` found a runaway thread |
+| 4 | 108 passed, 5 skipped, 2 failed | both timeouts: `test-upstream-features`, `test-agent-mcp-e2e` |
+| 5 | **110 passed, 5 skipped, 0 failed** | clean, after all three fixes |
+
+### 1. The round-trip gate had been dead since 0.2.33
+
+`test-document-roundtrip-e2e.ps1` was written 2026-11-06 and **never registered**
+in `run-all-checks.ps1`. The 0.2.33 egress chokepoint (2026-11-08) made
+`/extract` answer `409 conflict: document is 'pending'` for any unsanitized
+document, so all three of its `/extract` call sites had been failing since then.
+`test-format-coverage-e2e.ps1` documents the same fix at its step 2.
+
+Fixed: 3 `/extract` -> `POST /sanitize` with `{"data_level":"T3"}`, reading
+`sanitized_text`; 2 assertions inverted (the redaction ledger stores digests only,
+so absence of the identifier IS the proof extraction read it). Registered at
+`run-all-checks.ps1:774`. Now **33 passed, 0 failed**.
+
+### 2. The retention tool could not see the thread it exists to reclaim
+
+`clean-thread-workspaces.ps1` posted bare `{}` to `/api/threads/search`, which is
+`limit: int = Field(default=100, ge=1, le=1000)` (`threads.py:516`). It saw 100 of
+250 threads, and the runaway was outside the page. Fixed to `{"limit":1000}` ->
+239 threads visible, runaway appeared as a candidate.
+
+The runaway itself: thread `92433a18` ("Loan Agreement Document Review") held
+**7,356 checkpoints** and 10,251 writes. Deleted via the API (525.6 s), then
+`repair-deer-flow-checkpoints.ps1` reclaimed the 944 MB WAL. Store went
+50,836 -> 43,480 rows, 4,935 MB, WAL 0 MB. Detail:
+`CHECKPOINT-REMEDIATION-2026-12-13.md`.
+
+### 3. Two gates timed out because they inherited the picker default
+
+Neither was a regression. Both omitted `context.model_name`, so their runtime
+became a function of whichever model sat first in the picker; when the default was
+promoted to qwen4 on 2026-12-10, both silently became qwen4 benchmarks.
+
+Measured on this box, idle: qwen4 prefills a 22,023-token prompt in **661.2 s**
+(34.87 tok/s) against a 900 s budget, because 199 MCP tool schemas are bound into
+every agent prompt. The same run on `nemotron-3.5-bolt:e4b-q8_0` takes **81.9 s**.
+
+Both gates now pin `-ModelName nemotron-bolt-7b-local`. `test-agent-mcp-e2e` also
+gained **E1d**, asserting the pinned tag is in the roster AND installed, so a
+missing tag fails in one second instead of surfacing as a 900 s timeout.
+
+The guardrails check in `test-upstream-features.ps1` also had a **false pass**: its
+`runs/wait` sat outside any `try/catch`, so a 300 s timeout fell through to the
+"did the model attempt the denied tool?" branch, found no attempt, and returned
+PASS — on the one check that proves a destructive tool is refused. A timeout now
+returns SKIP with the reason. Full detail: `QWEN4-THROUGHPUT-2026-12-13.md`.
+
 The 5 skips are all CANNOT CHECK by design:
 - `test-release-provenance` — the published revision is not an ancestor of HEAD
   (unrelated histories); the images' revision labels are verified separately by
