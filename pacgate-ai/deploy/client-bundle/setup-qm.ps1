@@ -753,8 +753,13 @@ QM_PUBLIC_URL=$qmPublicUrl
     # provisions and destroys its own per-scope containers.
     # $PSScriptRoot is <repo>\deploy\client-bundle, so the repo root is two up.
     $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
+    # The keeper resolves `<StagedDir>/compose.qm.yaml`. `$PSScriptRoot is
+    # <repo>/deploy/client-bundle, which has NO compose.qm.yaml - the staged copy
+    # lives at <bundle>/qm-pacgate. Passing `$PSScriptRoot made the keeper exit 2
+    # CANNOT CHECK on every machine, so the sandbox image stayed unowned and a
+    # prune could collect it. Measured 2026-12-13.
     if (Test-Path -LiteralPath $keeper) {
-        & $keeper -StagedDir $PSScriptRoot
+        & $keeper -StagedDir (Join-Path $PSScriptRoot 'qm-pacgate')
         if ($LASTEXITCODE -ne 0) {
             # Not fatal: the stack works until a prune removes the image, and this
             # install is otherwise complete. Say so loudly rather than aborting.
