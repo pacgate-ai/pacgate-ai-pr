@@ -45,6 +45,22 @@ param(
     # KeyError-class defect it is meant to catch but was only a timeout.
     # 900s matches DEERFLOW_STREAM_IDLE_TIMEOUT_S in both compose files.
     [int]$TimeoutSec     = 900,
+    # Pacgate 2026-12-13: pin the model this gate drives. It asserts the TOOL LOOP,
+    # not model quality, so it must not inherit models[0] - that made its runtime a
+    # function of whichever model happened to be first in the picker.
+    #
+    # MEASURED on this box (RX 7600 XT 16 GB + 31 GB RAM), 2026-12-13:
+    #   qwen4:35b-a3b   22,023-token prompt -> 661.2 s, prefill 34.87 tok/s.
+    #                   The agent prompt is ~24k tokens (199 cached MCP tools), so
+    #                   prefill ALONE exceeds the 900 s budget and E2 can never pass.
+    #   nemotron-3.5-bolt:e4b-q8_0  same run -> 81.9 s, tool call recorded.
+    # Both were measured on an idle box. The earlier "~100 tok/s" note above was
+    # wrong: qwen4 is 34.4 GB on disk against 16 GB VRAM + 31 GB RAM, so it runs
+    # 52%/48% CPU/GPU and prefills at a third of that.
+    #
+    # This is why runs 1-2 passed 9/9 and runs 3-4 failed: the picker default had
+    # been promoted to qwen4 in between, and the gate silently followed it.
+    [string]$ModelName   = 'nemotron-bolt-7b-local',
     [string]$ServerFile  = 'deploy/pacgate-mcp/server.py'
 )
 
@@ -203,6 +219,30 @@ try {
     Write-Host "  [SKIP] E1b could not read the picker roster ($($_.Exception.Message))" -ForegroundColor Yellow
 }
 
+# ── E1d: the model THIS GATE drives must be installed ────────────────────────
+# E2 pins $ModelName so its runtime does not depend on the picker default. That
+# only helps if the pinned tag exists: a missing one makes deer-flow answer 200
+# with an `ai` message carrying "model 'x' not found", which E2 would report as a
+# 900 s timeout. Fail here instead, in under a second, naming the pull command.
+try {
+    $tags = (Invoke-WebRequest -Uri 'http://localhost:11434/api/tags' -UseBasicParsing -TimeoutSec 15).Content | ConvertFrom-Json
+    $installed = @($tags.models | ForEach-Object { $_.name })
+    $pinnedTag = $null
+    try {
+        $roster = (Invoke-WebRequest -Uri "$NginxUrl/api/models" -WebSession $session -UseBasicParsing -TimeoutSec 25).Content | ConvertFrom-Json
+        $pinnedTag = (@($roster.models) | Where-Object { $_.name -eq $ModelName } | Select-Object -First 1).model
+    } catch { }
+    if (-not $pinnedTag) {
+        Check "E1d the gate's pinned model '$ModelName' is in the picker roster" $false `
+            "no roster entry named '$ModelName'. E2 pins it by name, so a rename in deer-flow-config.yaml must be mirrored here."
+    } else {
+        Check "E1d the gate's pinned model '$ModelName' is installed" ($installed -contains $pinnedTag) `
+            "'$ModelName' -> '$pinnedTag' is NOT in ollama - pull it: ollama pull $pinnedTag"
+    }
+} catch {
+    Write-Host "  [SKIP] E1d could not read ollama /api/tags ($($_.Exception.Message))" -ForegroundColor Yellow
+}
+
 # ── E2: an agent run completes ────────────────────────────────────────────────
 try {
     $thread = (Invoke-WebRequest -Uri "$NginxUrl/api/threads" -Method Post -Body '{}' `
@@ -226,7 +266,7 @@ $body = @{
             content = 'Call the pacgate_list_connectors tool and tell me which connectors exist. You must call the tool; do not answer from memory.'
         })
     }
-    context = @{ thread_id = $threadId }
+    context = @{ thread_id = $threadId; model_name = $ModelName }
 } | ConvertTo-Json -Depth 12 -Compress
 
 try {
